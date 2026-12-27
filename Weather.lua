@@ -1575,6 +1575,8 @@ local function comboIndex(list,name)
     return 0
 end
 
+local displayedColorMode=Config.Mode
+local colorCheckTime=0
 pcall(function() UI.RemoveTab("Weather") end)
 local function drawMenu(tab)
     local scene = tab:Section("Weather","Left")
@@ -1590,14 +1592,18 @@ local function drawMenu(tab)
     effects:Toggle("wt_land","Landing effects",saved.landings,setLandings)
     effects:Toggle("wt_tfe","Thunder screen flash",saved.flash,setFlash)
     local colors=tab:Section("Weather colors","Right")
-    for _,mode in ipairs(modes) do
-        local cb=colorCallbacks[mode]
-        local c=fromHex(saved["color"..mode]) or colorBase[mode]
-        local version=colorVersions[mode] or 0
-        colors:Toggle("wt_custom_"..mode.."_"..version,"Custom "..mode.." color",saved["custom"..mode],cb.toggle)
-        colors:ColorPicker("wt_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
-        colors:Button("Reset "..mode.." color",cb.reset)
+    local mode=displayedColorMode
+    local cb=colorCallbacks[mode]
+    local c=fromHex(saved["color"..mode]) or colorBase[mode]
+    local version=colorVersions[mode] or 0
+    local function selectedOnly(fn)
+        return function(...)
+            if Config.Mode==mode then fn(...) end
+        end
     end
+    colors:Toggle("wt_custom_"..mode.."_"..version,"Custom "..mode.." color",saved["custom"..mode],selectedOnly(cb.toggle))
+    colors:ColorPicker("wt_color_"..mode.."_"..version,c.R,c.G,c.B,1,selectedOnly(cb.pick))
+    colors:Button("Reset "..mode.." color",selectedOnly(cb.reset))
 end
 pcall(function() UI.AddTab("Weather",drawMenu) end)
 
@@ -1605,6 +1611,11 @@ nextBoltTimer = randf(Config.THUNDER_BOLT_MIN_INTERVAL, Config.THUNDER_BOLT_MAX_
 gustNextTimer = randf(Config.GUST_MIN_INTERVAL, Config.GUST_MAX_INTERVAL)
 
 cleanupConnection = RunService.RenderStepped:Connect(function(dt)
+    colorCheckTime=colorCheckTime+(dt or 0.016)
+    if colorCheckTime>=1 then
+        colorCheckTime=colorCheckTime%1
+        displayedColorMode=Config.Mode
+    end
     if saveDelay then
         saveDelay=saveDelay-(dt or 0.016)
         if saveDelay<=0 then flushSettings() end
