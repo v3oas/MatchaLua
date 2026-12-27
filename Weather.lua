@@ -52,8 +52,8 @@ local Config = {
 
     GUST_ENABLED       = true,
     GUST_AFFECTS_COUNT = true,
-    GUST_MIN_INTERVAL  = 8.0,
-    GUST_MAX_INTERVAL  = 25.0,
+    GUST_MIN_INTERVAL  = 3.0,
+    GUST_MAX_INTERVAL  = 7.0,
     GUST_MIN_DURATION  = 2.0,
     GUST_MAX_DURATION  = 6.0,
     GUST_DIRECTION_X   = 15.0,
@@ -981,7 +981,8 @@ local function spawnBolt(playerPos)
             dz = (look.Z*math.cos(yaw)+look.X*math.sin(yaw))/len
         end
     end
-    local distance = randf(80,Config.THUNDER_BOLT_RADIUS)
+    local radius=math.min(Config.THUNDER_BOLT_RADIUS,Config.MAX_RENDER_DISTANCE*0.95)
+    local distance=randf(math.min(80,radius*0.62),radius)
     local x,z = playerPos.X+dx*distance, playerPos.Z+dz*distance
     local ground = getGround(x,z,playerPos.Y)
     local foot = ground and ground.Position or Vector3.new(x,playerPos.Y,z)
@@ -991,6 +992,8 @@ local function spawnBolt(playerPos)
     local main = channel(top,foot,quality=="Low" and 4 or 5,22,0)
     local paths = {main}
     local forks = quality=="High" and 5 or quality=="Low" and 1 or 3
+    if Config.lightStyle=="Single bolt" then forks=0
+    elseif Config.lightStyle=="Branching" then forks=forks+2 end
     for i=1,forks do
         local idx = math.random(math.floor(#main*0.42),math.floor(#main*0.91))
         local root = main[idx]
@@ -1032,9 +1035,9 @@ local function drawBolt(bolt,dt,camera)
                 if not path.blocked[i] then
                     local t = (i-1)/(#path-1)
                     local a = light * (main and 1 or (1-t*0.86)*0.74)
-                    if main and quality~="Low" then stroke(prev,cur,corona,math.floor(9*size+0.5),a*0.23) end
-                    if main or quality=="High" then stroke(prev,cur,filament,main and 5 or 2,a*0.55) end
-                    stroke(prev,cur,COL_BOLT_CORE,main and math.max(2,math.floor(2.5*size+0.5)) or 1,a)
+                    if main and quality~="Low" then stroke(prev,cur,Config.boltGlow or corona,math.floor(9*size+0.5),a*0.23) end
+                    if main or quality=="High" then stroke(prev,cur,Config.boltInner or filament,main and 5 or 2,a*0.55) end
+                    stroke(prev,cur,Config.boltCore or COL_BOLT_CORE,main and math.max(2,math.floor(2.5*size+0.5)) or 1,a)
                 end
             end
             prev,ok = cur,visible
@@ -1066,6 +1069,7 @@ local function updateFlash(dt, viewportSize)
     local t = flashAge / Config.THUNDER_FLASH_DURATION
 
     local alpha = (1 - t) * Config.THUNDER_FLASH_MAX_ALPHA
+    flashSquare.Color=Config.boltCore or COL_BOLT_CORE
     flashSquare.Size       = viewportSize
     flashSquare.Position   = Vector2.new(0, 0)
     flashSquare.Transparency = opacity(alpha)
@@ -1074,7 +1078,7 @@ end
 
 local function tickThunder(dt, camPos, camera, target)
 
-    tickRain(dt, camPos, camera, target)
+    if Config.thunderRain then tickRain(dt, camPos, camera, target) end
 
     nextBoltTimer = nextBoltTimer - dt
     if nextBoltTimer <= 0 then
@@ -1107,6 +1111,8 @@ local flyBaseY, flyTargetY, nextFloorCheck
 local floorRay = Vector3.new(0,-96,0)
 
 local function flightLevel(center,dt)
+    if flyAnchor and Config.levelTime==elapsed then return flyBaseY end
+    Config.levelTime=elapsed
     if not flyAnchor then
         flyAnchor=center
         nextFloorCheck=0
@@ -1415,6 +1421,500 @@ local function ensureFirefliesCount(target)
     end
 end
 
+function Config.initStarfall()
+    local sin,cos,V=math.sin,math.cos,Vector2.new
+    local stars={}
+    local ice=Color3.fromRGB(178,211,255)
+    local core=Color3.fromRGB(255,251,232)
+    local remaining=0
+    function Config.switchStars(value)
+        Config.stars=value
+        stars={}
+        remaining=0
+    end
+    function Config.setInterval(seconds)
+        if Config.interval then remaining=remaining*seconds/Config.interval end
+        Config.interval=seconds
+    end
+    local function meteor(view)
+        if not viewX then return end
+        local fx,fz=forwardX or 0,forwardZ or -1
+        local right=Vector3.new(-fz,0,fx)
+        local up=Vector3.new(-fx*viewY,math.sqrt(math.max(0,1-viewY*viewY)),-fz*viewY)
+        local look=Vector3.new(viewX,viewY,viewZ)
+        local slope=tanY and tanY/1.09 or 0.70
+        local width=slope*view.X/math.max(view.Y,1)
+        local sign=math.random()<0.5 and 1 or -1
+        local fall=randf(0.25,0.51)*slope
+        for i=1,3 do
+            local start=look+right*(sign*randf(-0.85,0.05)*width)+up*(randf(0.54,0.91)*slope)
+            local path=right*(sign*randf(0.39,0.78)*width)-up*fall
+            if start.Y>0.025 and not Workspace:Raycast(frameCamera,start*900,occlusionParams) then
+                stars[#stars+1]={origin=start,path=path,u=0,life=randf(0.78,1.06),check=0}
+                return
+            end
+        end
+    end
+    function Config.starfall(dt,view)
+        remaining=remaining-dt
+        if remaining<=0 then
+            meteor(view)
+            if Config.starStyle=="Meteor shower" then
+                meteor(view)
+                if quality=="High" then meteor(view) end
+            end
+            remaining=Config.interval*randf(0.8,1.2)
+        end
+        for i=#stars,1,-1 do
+            local s=stars[i]
+            s.u=s.u+dt*Config.starSpeed/s.life
+            local u=s.u
+            if u>=1 then
+                table.remove(stars,i)
+            else
+                local dir=s.origin+s.path*u
+                if elapsed>=s.check then
+                    s.blocked=Workspace:Raycast(frameCamera,dir*900,occlusionParams)~=nil
+                    s.check=elapsed+0.08
+                end
+                if not s.blocked and dir.Y>0 then
+                    local pos=frameCamera+dir*900
+                    local head,ok=project(pos)
+                    if ok then
+                        local a=math.min(1,u*8,(1-u)*4,dir.Y*12)
+                        local prev=head
+                        local trail=math.min(u,Config.starStyle=="Long trails" and 0.62 or 0.32)
+                        for j=1,9 do
+                            local tail,visible=project(pos-s.path*(100*trail*j))
+                            if not visible then break end
+                            stroke(prev,tail,j<3 and core or ice,j<3 and 2 or 1,a*(1-j/10)^1.35)
+                            prev=tail
+                        end
+                        dot(head,7*size,ice,a*0.13)
+                        dot(head,3.6*size,ice,a*0.48)
+                        dot(head,1.9*size,core,a)
+                    end
+                end
+            end
+        end
+    end
+end
+Config.initStarfall()
+
+function Config.initLayers()
+    local sin,cos,min,max,abs,sqrt=math.sin,math.cos,math.min,math.max,math.abs,math.sqrt
+    local V,P,rgb=Vector2.new,Vector3.new,Color3.fromRGB
+    local tau=math.pi*2
+    local ink,ivory=rgb(26,21,49),rgb(255,248,217)
+    Config.markColor,Config.veinColor=ivory,ink
+    local wings={
+        {rgb(87,205,255),rgb(63,102,232),rgb(158,248,254)},
+        {rgb(255,164,68),rgb(209,69,38),rgb(255,222,115)},
+        {rgb(195,147,255),rgb(127,78,212),rgb(255,213,244)},
+        {rgb(72,228,190),rgb(22,137,158),rgb(192,255,209)}
+    }
+    local foliage={
+        {rgb(247,117,40),rgb(183,58,25),rgb(255,186,65)},
+        {rgb(255,190,48),rgb(228,118,17),rgb(255,228,110)},
+        {rgb(222,64,44),rgb(144,38,44),rgb(255,130,68)}
+    }
+    local mist=rgb(200,235,253)
+    local sky={rgb(226,241,255),rgb(188,216,255),rgb(248,251,255)}
+    Config.accents={Butterflies=wings,Leaves=foliage,Trails={{mist}},Twinkle={sky}}
+    local bugs,leaves,trails,field,nearby={},{},{},{},{}
+    local lastX,lastY,lastZ,lastFov
+    local nextCheck=0
+    -- Share one budget. Pick the most overdue visible sample so a busy
+    -- foreground cannot permanently starve the sky on slower frames.
+    local pending,age,rayX,rayY,rayZ,delay
+    local function clearView(item,x,y,z,interval)
+        if elapsed>=nextCheck then
+            local overdue=elapsed-(item.check or 0)
+            if overdue>=0 and (not pending or overdue>age) then
+                pending,age,rayX,rayY,rayZ,delay=item,overdue,x,y,z,interval
+            end
+        end
+        return item.clear
+    end
+    local function checkOne()
+        if pending and elapsed>=nextCheck then
+            pending.clear=not Workspace:Raycast(frameCamera,P(rayX,rayY,rayZ),occlusionParams)
+            pending.check=elapsed+delay
+            nextCheck=elapsed+(quality=="Low" and 0.032 or 0.016)
+        end
+        pending=nil
+    end
+    local function locate(item,x,y,z,interval)
+        if Config.range2(x,z)>Config.MAX_RENDER_DISTANCE^2 then return end
+        local dx,dy,dz=x-frameCamera.X,y-frameCamera.Y,z-frameCamera.Z
+        if not inFront(dx,dy,dz) then return end
+        local sc,ok
+        if fast then sc,ok=screenXYZ(dx,dy,dz) else sc,ok=WorldToScreen(P(x,y,z)) end
+        if not ok or not sc then return end
+        local d=sqrt(dx*dx+dy*dy+dz*dz)
+        if d>1 and clearView(item,dx,dy,dz,interval) then return sc,d end
+    end
+    local function face(a,b,c,tint,alpha)
+        local tri=getTri()
+        tri.PointA,tri.PointB,tri.PointC=a,b,c
+        paint(tri,triStyle[activeTris],tint,alpha)
+    end
+    -- Each wing hinges at the thorax. The hindwing follows slightly later.
+    local function butterfly(p,r,lean,bank,phase,glide,palette,alpha)
+        local cx,cy=p.X,p.Y
+        local ux,uy=r*cos(lean),r*sin(lean)
+        local detail=r>=8 and quality~="Low"
+        local bright,shade,light=palette[1],palette[2],palette[3]
+        local line=Config.veins and Config.veinColor or shade
+        local pearl=Config.markColor
+        local function body(d) return V(cx-uy*d,cy+ux*d) end
+        local thorax,waist=body(-0.11),body(0.10)
+        for side=-1,1,2 do
+            local function hinge(t)
+                local angle=0.49+0.77*sin(t)+0.085*sin(2*t+0.45)
+                angle=angle+(0.16+0.055*cos(t)-angle)*glide
+                local span=side*cos(angle+side*bank)
+                return span, -0.42*sin(angle)
+            end
+            local sx,sy=hinge(phase-0.32)
+            local function wing(u,v)
+                local y=sy*u+v
+                return V(cx+ux*sx*u-uy*y,cy+uy*sx*u+ux*y)
+            end
+            local function spot(x,y,w,h)
+                if not Config.markings or abs(sx)*r<5 then return end
+                local a,b=wing(x-w,y+h*0.24),wing(x+w,y-h*0.24)
+                face(a,wing(x-w*0.24,y-h),b,pearl,alpha)
+                face(a,b,wing(x+w*0.24,y+h),pearl,alpha)
+            end
+            local heel,tail,tip=wing(0.19,0.56),wing(0.41,0.68),wing(0.73,0.20)
+            local notch=wing(0.55,-0.06)
+            face(waist,heel,tail,shade,alpha)
+            face(waist,tail,tip,bright,alpha)
+            face(waist,tip,notch,shade,alpha)
+            if detail then
+                local rim,edge=wing(0.68,0.51),wing(0.56,0.65)
+                face(tail,edge,rim,line,alpha)
+                face(tail,rim,tip,line,alpha)
+                face(waist,wing(0.49,0.52),wing(0.63,0.28),light,alpha*0.82)
+                spot(0.555,0.54,0.049,0.064)
+                if r>12 then
+                    spot(0.635,0.405,0.032,0.042)
+                    if Config.veins then
+                        stroke(waist,wing(0.49,0.52),line,1,alpha*0.7)
+                        stroke(waist,wing(0.63,0.28),line,1,alpha*0.58)
+                    end
+                end
+            end
+            sx,sy=hinge(phase)
+            local crest,corner,outer=wing(0.70,-0.69),wing(1.00,-0.75),wing(0.92,-0.25)
+            local base,elbow=wing(0.66,0.08),wing(0.33,-0.49)
+            face(thorax,elbow,crest,light,alpha)
+            face(thorax,crest,outer,bright,alpha)
+            face(thorax,outer,base,shade,alpha)
+            face(thorax,base,waist,shade,alpha)
+            face(crest,corner,outer,line,alpha)
+            if detail then
+                local bevel=wing(1.025,-0.53)
+                face(corner,bevel,outer,line,alpha)
+                stroke(crest,elbow,line,1,alpha*0.84)
+                stroke(elbow,thorax,line,1,alpha*0.84)
+                stroke(outer,base,line,1,alpha)
+                stroke(base,waist,line,1,alpha)
+                stroke(heel,tail,line,1,alpha)
+                spot(0.865,-0.59,0.067,0.078)
+                if Config.veins then
+                    local joint=wing(0.45,-0.29)
+                    stroke(thorax,joint,line,1,alpha*0.64)
+                    stroke(joint,outer,line,1,alpha*0.74)
+                    stroke(joint,crest,line,1,alpha*0.67)
+                    if r>14 then stroke(joint,wing(0.79,-0.49),line,1,alpha*0.66) end
+                end
+                if r>=13 then
+                    spot(0.925,-0.44,0.04,0.058)
+                    if r>17 then spot(0.964,-0.652,0.023,0.035) end
+                    stroke(body(-0.28),V(cx+side*ux*0.14+uy*0.51,cy+side*uy*0.14-ux*0.51),ink,1,alpha)
+                end
+            end
+        end
+        stroke(body(-0.27),body(0.39),ink,max(1,r*0.115),alpha)
+        dot(body(-0.23),r*0.092,ink,alpha)
+    end
+    local function flight(dt,base)
+        local n=density<1 and 2 or density>1 and 4 or 3
+        local span=min(20,Config.MAX_RENDER_DISTANCE*0.95)
+        local cx,cz=frameCenter.X,frameCenter.Z
+        for i=#bugs,n+1,-1 do bugs[i]=nil end
+        for i=1,n do
+            local b=bugs[i]
+            if not b or b.span~=span then
+                local a=({-0.45,0.52,2.83,-1.89})[i]+randf(-0.1,0.1)
+                local fx,fz=forwardX or 0,forwardZ or -1
+                local dist=span*(i==1 and 0.43 or 0.63)
+                b={x=cx+dist*(fx*cos(a)-fz*sin(a)),z=cz+dist*(fz*cos(a)+fx*sin(a)),
+                   t=randf(0,tau),beat=randf(0,tau),rate=randf(0.65,1.04),
+                   tempo=randf(4.1,5.7),height=randf(0.28,2.85),span=span}
+                bugs[i]=b
+            end
+            local t=b.t+dt*b.rate
+            b.t=t
+            local glide=math.clamp((sin(t*1.84)-0.54)*2.45,0,1)
+            glide=glide*glide*(3-2*glide)
+            local rate=b.tempo*(1+0.13*sin(t*3.7)+0.08*cos(t*1.47))*(1-0.62*glide)
+            b.beat=(b.beat+dt*tau*rate)%tau
+            local path=min(1,span/17)
+            local dx=(b.x-cx+path*(3.32*sin(t)+1.25*sin(t*2.29))+span)%(span*2)-span
+            local dz=(b.z-cz+path*(2.78*cos(t*0.90)+1.18*sin(t*1.64))+span)%(span*2)-span
+            local y=base+b.height+0.81*sin(t*1.47)+0.26*sin(t*3.4)-0.065*cos(b.beat)*(1-glide)
+            local fade=min(1,(span-max(abs(dx),abs(dz)))/3)
+            local sc,d
+            if Config.insects[i].on then sc,d=locate(b,cx+dx,y,cz+dz,0.24) end
+            if sc and fade>0.02 then
+                local vx=3.32*cos(t)+2.86*cos(t*2.29)
+                local vz=-2.50*sin(t*0.90)+1.94*cos(t*1.64)
+                local turn=(forwardX or 0)*vz-(forwardZ or -1)*vx
+                local target=0.16*turn+0.12*sin(t*2.5)
+                b.lean=(b.lean or target)+(target-(b.lean or target))*(1-math.exp(-7*dt))
+                local lean=b.lean
+                local scale=math.clamp(325/(d+3),6,28)*size
+                butterfly(sc,scale,lean,0.16*sin(t*2.1)+0.08*lean,b.beat,glide,Config.insects[i].colors,fade*min(1,d-1))
+            end
+        end
+    end
+    local function maple(p,r,spin,tilt,palette,a)
+        local u,v=cos(spin)*r,sin(spin)*r
+        local function at(x,y)
+            return V(p.X+u*x*tilt-v*y,p.Y+v*x*tilt+u*y)
+        end
+        local base,tip=at(0,0.51),at(0,-1.03)
+        local detail=r>=6 and quality~="Low"
+        for side=-1,1,2 do
+            local tint=side<0 and palette[1] or palette[2]
+            local neck,point=at(side*0.33,-0.36),at(side*0.88,-0.55)
+            face(base,tip,neck,tint,a)
+            face(base,neck,point,side<0 and palette[3] or palette[1],a)
+            if detail then
+                local cut,edge=at(side*0.59,0.04),at(side*0.91,0.24)
+                face(base,point,cut,tint,a)
+                face(base,cut,edge,side<0 and palette[1] or palette[2],a)
+            else
+                face(base,point,at(side*0.61,0.27),tint,a)
+            end
+        end
+        stroke(base,at(-0.1,0.94),palette[2],1,a)
+        if detail then stroke(base,at(0,-0.64),palette[3],1,a*0.7) end
+    end
+    local function autumn(dt,base)
+        local n=math.floor(density*(quality=="Low" and 14 or quality=="High" and 30 or 23))
+        local span=min(33,Config.MAX_RENDER_DISTANCE)
+        local cx,cz=frameCenter.X,frameCenter.Z
+        for i=#leaves,n+1,-1 do leaves[i]=nil end
+        for i=1,n do
+            local l=leaves[i]
+            if not l or l.span~=span or l.age>l.life+0.94 then
+                local life=randf(4.8,7.4)
+                l={x=cx+span*randf(-1,1),z=cz+span*randf(-1,1),span=span,
+                    age=l and 0 or life*((i*0.618034)%1),life=life,height=randf(13,24),
+                    ground=base-2.92,phase=randf(0,tau),spin=randf(1.6,3.1),tone=foliage[math.random(3)]}
+                leaves[i]=l
+            end
+            l.age=l.age+dt
+            local fade=l.age-l.life
+            if landings or fade<0 then
+                local t=min(l.age,l.life)
+                local a=t*l.spin+l.phase
+                if fade<0 then
+                    l.x=l.x+dt*(1.46+gustDirX*gustIntensity*0.48)
+                    l.z=l.z+dt*(0.51+gustDirZ*gustIntensity*0.48)
+                end
+                local dx=(l.x-cx+1.45*sin(a)+span)%(span*2)-span
+                local dz=(l.z-cz+1.21*cos(a*0.71)+span)%(span*2)-span
+                local x,z=cx+dx,cz+dz
+                if not l.floorChecked and fade>=-0.42 and elapsed>=nextCheck then
+                    l.floorChecked=true
+                    local h=Workspace:Raycast(P(x,base+2,z),P(0,-18,0),groundParams)
+                    if h then l.target=h.Position.Y+0.065 end
+                    nextCheck=elapsed+0.018
+                end
+                if l.target then
+                    l.ground=l.ground+(l.target-l.ground)*min(1,dt/max(dt,-fade))
+                end
+                local y=l.ground+(1-t/l.life)*l.height+min(1,l.life-t)*0.39*sin(2*a)
+                local sc,d=locate(l,x,y,z,0.58)
+                if sc then
+                    local alpha=min(1,l.age*2,(span-max(abs(dx),abs(dz)))*0.48,1-max(0,fade)/0.94,d-1)
+                    local settle=math.clamp((fade+0.17)*4,0,1)
+                    local spin=0.93*sin(a)+0.55*a
+                    spin=spin+((math.pi-spin)%math.pi-math.pi*0.5)*settle
+                    local tilt=(0.16+0.84*abs(cos(a*0.83)))*(1-settle)+0.32*settle
+                    maple(sc,math.clamp(168/(d+4),2.6,14)*size,spin,tilt,l.tone,alpha)
+                end
+            end
+        end
+    end
+    local function breeze(dt,base)
+        local n=density>1 and 4 or density<1 and 2 or 3
+        local parts=quality=="Low" and 7 or quality=="High" and 16 or 11
+        local span=min(Config.MAX_RENDER_DISTANCE,36)
+        for i=#trails,n+1,-1 do trails[i]=nil end
+        for i=1,n do
+            local w=trails[i]
+            if not w or w.u>=1 or Config.range2(w.x,w.z)>(span+16)^2 then
+                local fx,fz=forwardX or 0,forwardZ or -1
+                local dist=span*randf(0.36,0.79)
+                local offset=randf(-0.56,0.56)*dist
+                local angle=0.32+randf(-0.34,0.34)
+                local dx,dz=cos(angle),sin(angle)
+                local speed=sqrt(gustDirX^2+gustDirZ^2)
+                if gustIntensity>0.15 and speed>0.1 then dx,dz=gustDirX/speed,gustDirZ/speed end
+                w={x=frameCenter.X+fx*dist-fz*offset,z=frameCenter.Z+fz*dist+fx*offset,
+                    y=base+randf(-0.65,6.7),dx=dx,dz=dz,len=min(span*1.4,randf(25,39)),
+                    u=w and -randf(0.12,0.75) or (i-1)*0.27,rate=randf(0.46,0.70),phase=randf(0,tau)}
+                trails[i]=w
+            end
+            w.u=w.u+dt*w.rate*(1+0.52*gustIntensity)
+            if w.u>0 and w.u<1 then
+                local s=(w.u-0.5)*w.len
+                local x,z=w.x+w.dx*s,w.z+w.dz*s
+                if Config.range2(x,z)<span^2 and clearView(w,x-frameCamera.X,w.y-frameCamera.Y,z-frameCamera.Z,0.36) then
+                    local fade=min(1,w.u*5,(1-w.u)*5)*(0.55+0.25*gustIntensity)
+                    local prev
+                    for j=0,parts do
+                        local f=j/parts
+                        local k=s+(f-0.5)*w.len*0.38
+                        local arc=k*0.38+w.phase
+                        local bend=1.18*sin(arc*0.62)
+                        local y=w.y+0.56*sin(arc)+0.22*sin(arc*1.66)
+                        local sc,ok=project(P(w.x+w.dx*k-w.dz*bend,y,w.z+w.dz*k+w.dx*bend))
+                        if ok and prev then
+                            local weight=sin(math.pi*(j-0.5)/parts)
+                            stroke(prev,sc,mist,max(1,1.42*size*weight),fade*weight*weight)
+                        end
+                        prev=ok and sc or nil
+                    end
+                end
+            end
+        end
+    end
+    -- Fixed sky directions keep stars in place as the camera rotates.
+    local function twinkle()
+        if not viewX then return end
+        local n=quality=="Low" and 88 or quality=="High" and 224 or 152
+        if not field[n] then
+            for i=#field+1,n do
+                local y=0.07+0.92*((i*0.754877666)%1)
+                local h=sqrt(1-y*y)
+                local az=i*2.399963+randf(-0.11,0.11)
+                field[i]={x=h*cos(az),y=y,z=h*sin(az),phase=randf(0,tau),
+                    r=randf(0.74,1.62),tint=sky[math.random(3)],rate=randf(1.3,3.5)}
+            end
+        end
+        if not lastX or lastFov~=tanX or n~=Config.skyCount or
+           viewX*lastX+viewY*lastY+viewZ*lastZ<0.995 then
+            lastX,lastY,lastZ,lastFov=viewX,viewY,viewZ,tanX
+            Config.skyCount=n
+            local limit=tanX and 1/sqrt(1+tanX*tanX+tanY*tanY)-0.125 or -0.11
+            nearby={}
+            for i=1,n do
+                local s=field[i]
+                if s.x*viewX+s.y*viewY+s.z*viewZ>limit then nearby[#nearby+1]=s end
+            end
+        end
+        for _,s in ipairs(nearby) do
+            if inFront(s.x,s.y,s.z) then
+                local sc,ok
+                if fast then sc,ok=screenXYZ(s.x,s.y,s.z)
+                else sc,ok=WorldToScreen(frameCamera+P(s.x,s.y,s.z)*900) end
+                if ok and clearView(s,s.x*900,s.y*900,s.z*900,1.65) then
+                    local t=elapsed*s.rate+s.phase
+                    local pulse=0.52+0.32*sin(t)+0.16*sin(t*2.17)
+                    local a=(0.48+0.52*pulse)*min(1,s.y*5)
+                    local r=min(size,1.3)*s.r
+                    local x,y=sc.X,sc.Y
+                    if s.r>1.20 then
+                        local reach=r*(2.2+3.1*pulse*pulse)
+                        local w=reach*0.68
+                        local core=max(0.68,r*0.65)
+                        local l,h=V(x-core,y),V(x+core,y)
+                        face(l,V(x,y-reach),h,s.tint,a)
+                        face(l,h,V(x,y+reach),s.tint,a)
+                        stroke(V(x-w,y),V(x+w,y),s.tint,1,a*0.94)
+                        if pulse>0.77 and quality~="Low" then
+                            local m=reach*0.34
+                            stroke(V(x-m,y-m),V(x+m,y+m),s.tint,1,(pulse-0.77)*2.6)
+                            stroke(V(x-m,y+m),V(x+m,y-m),s.tint,1,(pulse-0.77)*2.6)
+                        end
+                    else
+                        stroke(V(x-0.6,y),V(x+0.6,y),s.tint,1,a)
+                    end
+                end
+            end
+        end
+    end
+    function Config.resetLayer(name)
+        if name=="Butterflies" then bugs={}
+        elseif name=="Leaves" then leaves={}
+        elseif name=="Trails" then trails={}
+        else field,nearby,lastX={},{},nil end
+    end
+    local function windSweep()
+        local w=Config.sweep
+        if not w or gustElapsed<w.time then
+            local fx,fz=forwardX or 0,forwardZ or -1
+            local side=(-fz*gustDirX+fx*gustDirZ)>=0 and 1 or -1
+            local d=min(randf(13,22),Config.MAX_RENDER_DISTANCE*0.64)
+            w={x=frameCenter.X+fx*d,y=frameCenter.Y+randf(-0.45,3.25),
+               z=frameCenter.Z+fz*d,dx=-fz*side,dz=fx*side,d=d,
+               phase=randf(0,tau),rise=randf(-0.5,1.45),duration=gustTimer+gustElapsed}
+            Config.sweep=w
+            local count=quality=="Low" and 2 or 3
+            for i=1,count do
+                local life=min(w.duration*0.82,randf(1.4,2.15))
+                w[i]={start=(i-1)/(count-1)*(w.duration-life),life=life,
+                    y=i==1 and 0 or randf(-1.5,1.6),len=randf(0.35,0.69),bend=randf(0.26,0.78)}
+            end
+        end
+        w.time=gustElapsed
+        local n=quality=="Low" and 7 or 12
+        for i,r in ipairs(w) do
+            local u=(gustElapsed-r.start)/r.life
+            if u>0 and u<1 then
+                local shift=(u-0.5)*w.d*1.94
+                local y=w.y+r.y+w.rise*u
+                if clearView(r,w.x+w.dx*shift-frameCamera.X,y-frameCamera.Y,w.z+w.dz*shift-frameCamera.Z,0.4) then
+                    local fade=min(1,u*5,(1-u)*4)*min(1,gustIntensity*2.5)
+                    local prev
+                    for j=0,n do
+                        local f=j/n
+                        local k=shift+(f-0.5)*r.len*w.d
+                        local a=k*0.34+w.phase+i*0.65
+                        local h=y+r.bend*sin(a)+0.13*cos(a*1.7)
+                        local sc,ok=project(P(w.x+w.dx*k,h,w.z+w.dz*k))
+                        if prev and ok then
+                            local weight=sin(math.pi*(j-0.5)/n)
+                            stroke(prev,sc,mist,1+0.46*weight,0.60*fade*weight*weight)
+                        end
+                        prev=ok and sc or nil
+                    end
+                end
+            end
+        end
+    end
+    function Config.layers(dt)
+        if gustActive then windSweep() end
+        if Config.Butterflies or Config.Leaves or Config.Trails then
+            local base=flightLevel(frameCenter,dt)
+            if Config.Butterflies then flight(dt,base) end
+            if Config.Leaves then autumn(dt,base) end
+            if Config.Trails then breeze(dt,base) end
+        end
+        if Config.Twinkle then twinkle() end
+        checkOne()
+    end
+end
+Config.initLayers()
+
+Config.layerNames={"Butterflies","Leaves","Trails","Twinkle"}
 local modes = {"Rain","Drizzle","Thunder","Snow","Blizzard","Blossoms","Fireflies"}
 local levels = {"Light","Medium","Heavy"}
 local qualities = {"Low","Balanced","High"}
@@ -1444,7 +1944,12 @@ local function setDistance(v)
 end
 local function setVisibility(v) visibility = math.clamp(v,20,100)/100 end
 local function setEnabled(v) Config.Enabled = v end
-local function setWind(v) Config.GUST_ENABLED = v end
+local function setWind(v)
+    Config.GUST_ENABLED=v
+    gustNextTimer,gustElapsed,gustIntensity=0,0,0
+    gustActive=false
+    Config.sweep=nil
+end
 local function setLandings(v)
     landings = v
     if not v then
@@ -1530,15 +2035,39 @@ local function bind(key,default,apply,options,lo,hi)
     return function(v,label) update(v,label,false) end
 end
 setEnabled=bind("enabled",true,setEnabled)
-selectMode=bind("weather","Rain",selectMode,modes)
+Config.options={}
+for i,name in ipairs(modes) do Config.options[i]=name end
+Config.options[#modes+1]="None"
+selectMode=bind("weather",loaded.weather and "None" or "Rain",selectMode,Config.options)
 selectDensity=bind("amount","Medium",selectDensity,levels)
 setSize=bind("size",110,setSize,nil,65,180)
 setVisibility=bind("visibility",85,setVisibility,nil,20,100)
 setDistance=bind("distance",500,setDistance,nil,10,1000)
 selectQuality=bind("quality","Balanced",selectQuality,qualities)
-setWind=bind("wind",true,setWind)
+setWind=bind("wind",false,setWind)
 setLandings=bind("landings",true,setLandings)
 setFlash=bind("flash",false,setFlash)
+Config.switch={}
+for _,name in ipairs(Config.layerNames) do
+    Config.switch[name]=bind(name,false,function(v)
+        Config[name]=v
+        Config.resetLayer(name)
+        Config.layerActive=Config.Butterflies or Config.Leaves or Config.Trails or Config.Twinkle
+    end)
+end
+Config.lightStyles={"Forked","Single bolt","Branching"}
+Config.starStyles={"Classic","Long trails","Meteor shower"}
+Config.pickLight=bind("lightStyle","Forked",function(_,v) Config.lightStyle=v end,Config.lightStyles)
+Config.pickStar=bind("starStyle","Classic",function(_,v) Config.starStyle=v end,Config.starStyles)
+Config.rainSwitch=bind("thunderRain",true,function(v)
+    Config.thunderRain=v
+    if not v and Config.Mode=="Thunder" then clearDrops() end
+end)
+Config.setVeins=bind("veins",true,function(v) Config.veins=v end)
+Config.setMarks=bind("markings",true,function(v) Config.markings=v end)
+Config.toggleStars=bind("starfall",false,Config.switchStars)
+Config.speedStars=bind("starSpeed",100,function(v) Config.starSpeed=v/100 end,nil,25,300)
+Config.rateStars=bind("starInterval",6,Config.setInterval,nil,1,60)
 if loaded.lightningFade=="false" then loaded.lightningFadeMs=nil end
 Config.setLightningFadeMs=bind("lightningFadeMs",405,function(v) Config.LIGHTNING_FADE_MS=v end,nil,1,2000)
 -- Each mode keeps its own color. Original palettes remain available for reset.
@@ -1554,6 +2083,16 @@ local colorModes = {
 -- The first entry may be white, so choose a useful accent as the reference.
 local colorBase = {Rain=COL_RAIN,Drizzle=COL_RAIN,Thunder=COL_RAIN,
     Snow=COL_SNOW_ARM,Blizzard=COL_SNOW_ARM,Blossoms=rose,Fireflies=gold}
+Config.pickers={}
+for i,name in ipairs(modes) do Config.pickers[i]=name end
+for _,name in ipairs(Config.layerNames) do
+    Config.pickers[#Config.pickers+1]=name
+    colorBase[name]=Config.accents[name][1][1]
+    colorModes[name]={}
+    for _,group in ipairs(Config.accents[name]) do
+        for _,c in ipairs(group) do table.insert(colorModes[name],c) end
+    end
+end
 local function toHex(c)
     return string.format("%02X%02X%02X",math.floor(c.R*255+0.5),
         math.floor(c.G*255+0.5),math.floor(c.B*255+0.5))
@@ -1579,21 +2118,22 @@ local rebuildMenu=false
 local function refreshPalette()
     paletteMap={}
     local mode=Config.Mode
-    local key="color"..mode
-    local chosen=fromHex(saved[key] or "")
-    if saved["custom"..mode] and chosen then
-        local base=colorBase[mode]
-        for _,original in ipairs(colorModes[mode]) do
-            paletteMap[original]=shade(base,original,chosen)
-        end
-    end
-    if mode=="Thunder" and saved.lightningHex~=toHex(corona) then
-        local light=fromHex(saved.lightningHex)
-        if light then
-            for _,original in ipairs({corona,filament,COL_BOLT_CORE}) do
-                paletteMap[original]=shade(corona,original,light)
+    for _,name in ipairs(Config.pickers) do
+        if name~="Butterflies" and (name==mode or Config.accents[name]) and saved["custom"..name] then
+            local chosen=fromHex(saved["color"..name])
+            if chosen then
+                for _,original in ipairs(colorModes[name]) do
+                    paletteMap[original]=shade(colorBase[name],original,chosen)
+                end
             end
         end
+    end
+    local light=fromHex(saved.lightningHex) or corona
+    Config.boltGlow=light
+    Config.boltInner=light
+    Config.boltCore=Color3.new(0.20+light.R*0.80,0.20+light.G*0.80,0.20+light.B*0.80)
+    if saved.lightningHex==toHex(corona) then
+        Config.boltInner,Config.boltCore=filament,COL_BOLT_CORE
     end
     for _,drop in ipairs(drops) do
         drop.Line.Color=paletteMap[COL_RAIN] or COL_RAIN
@@ -1606,10 +2146,51 @@ local function saveColorSetting(key,value)
     refreshPalette()
 end
 local colorCallbacks={}
-local colorVersions={bolt=fromHex(saved.lightningHex) or corona}
+local colorVersions={boltVersion=0,bolt=fromHex(saved.lightningHex) or corona}
+Config.details={
+    {key="veinColor",label="Wing veins",flag="veins",toggle=Config.setVeins},
+    {key="markColor",label="Wing markings",flag="markings",toggle=Config.setMarks}
+}
+for _,d in ipairs(Config.details) do
+    local key=d.key
+    d.default=Config[key]
+    fields[#fields+1]=key
+    Config[key]=fromHex(loaded[key]) or d.default
+    saved[key]=toHex(Config[key])
+    d.pick=function(c)
+        if c and c.R then Config[key]=c; saveColorSetting(key,toHex(c)) end
+    end
+end
+Config.insects={}
+for i,original in ipairs(Config.accents.Butterflies) do
+    local key="butterfly"..i
+    local slot={colors=original,swatch=original[1]}
+    Config.insects[i]=slot
+    slot.toggle=bind(key.."On",true,function(v) slot.on=v end)
+    fields[#fields+1]=key
+    local function tint(c)
+        slot.swatch=c
+        if toHex(c)==toHex(original[1]) then
+            slot.colors=original
+        else
+            slot.colors={c,Color3.new(c.R*0.52,c.G*0.48,c.B*0.65),
+                Color3.new(c.R*0.57+0.43,c.G*0.57+0.43,c.B*0.57+0.43)}
+        end
+        return toHex(c)
+    end
+    local legacy=loaded.customButterflies=="true" and fromHex(loaded.colorButterflies)
+    saved[key]=tint(fromHex(loaded[key]) or legacy or original[1])
+    slot.pick=function(c)
+        if c and c.R then
+            local hex=tint(c)
+            if hex~=saved[key] then saved[key]=hex; saveDelay=0.4 end
+        end
+    end
+    slot.reset=function() slot.pick(original[1]) end
+end
 local colorWidgets={}
 local resettingColor={}
-for _,mode in ipairs(modes) do
+for _,mode in ipairs(Config.pickers) do
     local customKey,colorKey="custom"..mode,"color"..mode
     fields[#fields+1]=customKey
     fields[#fields+1]=colorKey
@@ -1628,12 +2209,16 @@ for _,mode in ipairs(modes) do
             end
         end,
         reset=function()
+            if mode=="Butterflies" then
+                for _,d in ipairs(Config.details) do d.pick(d.default) end
+                for _,slot in ipairs(Config.insects) do slot.reset() end
+            end
             colorCallbacks[mode].swatch=colorBase[mode]
             saveColorSetting(customKey,false)
             saveColorSetting(colorKey,defaultHex)
             resettingColor[mode]=true
             local widget=colorWidgets[mode]
-            local id=(mode=="Thunder" and "wt_storm_rain_v2_" or "wt_type_color_"..mode.."_")..(colorVersions[mode] or 0)
+            local id="wt_type_color_"..mode.."_"..(colorVersions[mode] or 0)
             if widget then pcall(function() widget:SetValue(colorBase[mode]) end) end
             pcall(function() UI.SetValue(id,colorBase[mode]) end)
             resettingColor[mode]=nil
@@ -1650,67 +2235,157 @@ end
 
 local syncingTypes=false
 local function chooseWeather(index,mode,value)
-    if syncingTypes then return end
-    if value and Config.Mode~=mode then
-        selectMode(index-1,mode)
-        refreshPalette()
-        rebuildMenu=true
-    end
+    if syncingTypes or (not value and mode~=Config.Mode) then return end
+    if value and mode==Config.Mode then return end
     syncingTypes=true
-    for _,name in ipairs(modes) do
-        pcall(function() UI.SetValue("wt_type_"..name,name==Config.Mode) end)
+    local previous=Config.Mode
+    if value then
+        selectMode(index-1,mode)
+    else
+        selectMode(#modes,"None")
+    end
+    refreshPalette()
+    if previous~="None" and value then
+        pcall(function() UI.SetValue("wt_type_"..previous,false) end)
     end
     syncingTypes=false
+    rebuildMenu=true
+end
+Config.toggleButterflies=function(v)
+    if v~=saved.Butterflies then
+        Config.switch.Butterflies(v)
+        rebuildMenu=true
+    end
 end
 pcall(function() UI.RemoveTab("Weather") end)
+Config.pages={"Weather","Nature","Wind","Sky"}
+Config.layerLabels={Butterflies="Butterflies",Leaves="Autumn Leaves",Trails="Wind Trails",Twinkle="Twinkling Stars"}
 local function drawMenu(tab)
-    local scene = tab:Section("Weather","Left")
+    rebuildMenu=false
+    local types=tab:Section("Weather Types V2","Left",Config.pages)
+    local page=types.page
+    local all=type(page)~="number"
+    local function row(mode,index,label)
+        local cb=colorCallbacks[mode]
+        local c=cb.swatch
+        local version=colorVersions[mode] or 0
+        if index then
+            types:Toggle("wt_type_"..mode,mode=="Thunder" and "Thunder  -  Lightning" or mode,
+                Config.Mode==mode,function(v) chooseWeather(index,mode,v) end)
+        else
+            types:Toggle("wt_layer_"..mode,label,saved[mode],mode=="Butterflies" and Config.toggleButterflies or Config.switch[mode])
+        end
+        if mode=="Thunder" then
+            local bolt=colorVersions.bolt
+            local suffix="_"..colorVersions.boltVersion
+            types:ColorPicker("wt_lightning"..suffix,bolt.R,bolt.G,bolt.B,1,function(light)
+                if not light or not light.R then return end
+                colorVersions.bolt=light
+                saveColorSetting("lightningHex",toHex(light))
+            end)
+            if Config.Mode~="Thunder" then return end
+            types:Combo("wt_light_style","Lightning style",Config.lightStyles,
+                comboIndex(Config.lightStyles,saved.lightStyle),Config.pickLight)
+            types:SliderInt("wt_storm_duration_v2"..suffix,"Lightning fade time (Default is 405 ms)",1,2000,
+                saved.lightningFadeMs,Config.setLightningFadeMs)
+            types:Toggle("wt_storm_rain","Thunder rain",saved.thunderRain,Config.rainSwitch)
+        end
+        local pickerId="wt_type_color_"..mode.."_"..version
+        if mode=="Butterflies" then
+            if not saved.Butterflies then return end
+            for i,slot in ipairs(Config.insects) do
+                local col=slot.swatch
+                local id="wt_butterfly_"..i
+                local extra=i==4 and " (Heavy)" or i==3 and " (Medium+)" or ""
+                types:Toggle(id,"Butterfly "..i..extra,slot.on,slot.toggle)
+                types:ColorPicker(id.."_color_"..version,col.R,col.G,col.B,1,slot.pick)
+            end
+        else
+            colorWidgets[mode]=types:ColorPicker(pickerId,c.R,c.G,c.B,1,cb.pick)
+        end
+        if mode=="Thunder" then
+            types:Toggle("wt_tfe","Thunder screen flash",saved.flash,setFlash)
+        elseif mode=="Butterflies" and saved.Butterflies then
+            for _,d in ipairs(Config.details) do
+                local color=Config[d.key]
+                types:Toggle("wt_"..d.flag,d.label,saved[d.flag],d.toggle)
+                types:ColorPicker("wt_"..d.key.."_"..version,color.R,color.G,color.B,1,d.pick)
+            end
+        end
+    end
+    if all or page==0 then
+        for i=1,5 do row(modes[i],i) end
+    end
+    if all or page==1 then
+        for i=6,7 do row(modes[i],i) end
+        row("Butterflies",nil,Config.layerLabels.Butterflies)
+        row("Leaves",nil,Config.layerLabels.Leaves)
+    end
+    if all or page==2 then
+        types:Toggle("wt_wind","Wind gusts",saved.wind,setWind)
+        row("Trails",nil,Config.layerLabels.Trails)
+    end
+    if all or page==3 then
+        row("Twinkle",nil,Config.layerLabels.Twinkle)
+        types:Toggle("wt_starfall","Starfall",saved.starfall,function(v)
+            if v==saved.starfall then return end
+            Config.toggleStars(v)
+            rebuildMenu=true
+        end)
+        if saved.starfall then
+            types:Combo("wt_star_style","Starfall style",Config.starStyles,
+                comboIndex(Config.starStyles,saved.starStyle),Config.pickStar)
+            types:SliderInt("wt_star_speed","Star speed (%)",25,300,saved.starSpeed,Config.speedStars)
+            types:SliderInt("wt_star_interval","Average seconds between stars",1,60,saved.starInterval,Config.rateStars)
+        end
+    end
+    local scene = tab:Section("Display","Right")
     scene:Toggle("wt_en","Enabled",saved.enabled,setEnabled)
     scene:Combo("wt_density","Amount",levels,comboIndex(levels,saved.amount),selectDensity)
     scene:SliderInt("wt_size_pct","Particle size (%)",65,180,saved.size,setSize)
     scene:SliderInt("wt_visibility_pct","Visibility (%)",20,100,saved.visibility,setVisibility)
     scene:SliderInt("wt_distance","Render distance (studs)",10,1000,saved.distance,setDistance)
     scene:Combo("wt_quality","Quality",qualities,comboIndex(qualities,saved.quality),selectQuality)
-    local types=tab:Section("Weather types  v2","Left")
-    for index,mode in ipairs(modes) do
-        local cb=colorCallbacks[mode]
-        local c=cb.swatch
-        local version=colorVersions[mode] or 0
-        local thunder=mode=="Thunder" and Config.Mode=="Thunder"
-        types:Toggle("wt_type_"..mode,thunder and "Thunder  -  Rain / Lightning" or mode,Config.Mode==mode,function(v)
-            chooseWeather(index,mode,v)
-        end)
-        local pickerId=(thunder and "wt_storm_rain_v2_" or "wt_type_color_"..mode.."_")..version
-        if thunder then
-            local bolt=colorVersions.bolt
-            colorWidgets[mode]=nil
-            types:ColorPicker2(pickerId,{c.R,c.G,c.B,1},"wt_storm_bolt_v2",{bolt.R,bolt.G,bolt.B,1},
-                function(rainColor,_,boltColor)
-                    if resettingColor[mode] then return end
-                    if rainColor then cb.pick(rainColor) end
-                    if boltColor then colorVersions.bolt=boltColor; saveColorSetting("lightningHex",toHex(boltColor)) end
-                end)
-            types:SliderInt("wt_storm_duration_v2","Lightning fade time (Default is 405 ms)",1,2000,
-                saved.lightningFadeMs,Config.setLightningFadeMs)
+    scene:Toggle("wt_land","Landing effects",saved.landings,setLandings)
+    local reset
+    if Config.Mode~="None" then
+        reset=tab:Section("Colors","Left")
+        if Config.Mode=="Thunder" then
+            reset:Button("Reset rain color",colorCallbacks.Thunder.reset)
+            reset:Button("Reset lightning color and fade",function()
+                colorVersions.bolt=corona
+                colorVersions.boltVersion=colorVersions.boltVersion+1
+                saveColorSetting("lightningHex",toHex(corona))
+                Config.setLightningFadeMs(405)
+                flushSettings()
+                rebuildMenu=true
+            end)
         else
-            colorWidgets[mode]=types:ColorPicker(pickerId,c.R,c.G,c.B,1,cb.pick)
+            reset:Button("Reset "..Config.Mode.." color",colorCallbacks[Config.Mode].reset)
         end
     end
-    local effects = tab:Section("Effects","Right")
-    effects:Toggle("wt_wind","Wind gusts",saved.wind,setWind)
-    effects:Toggle("wt_land","Landing effects",saved.landings,setLandings)
-    effects:Toggle("wt_tfe","Thunder screen flash",saved.flash,setFlash)
-    local reset=tab:Section("Colors","Right")
-    reset:Button("Reset selected weather color",function() colorCallbacks[Config.Mode].reset() end)
+    for _,name in ipairs(Config.layerNames) do
+        if saved["custom"..name] or (name=="Butterflies" and saved.Butterflies) then
+            reset=reset or tab:Section("Colors","Left")
+            reset:Button("Reset "..Config.layerLabels[name].." color",colorCallbacks[name].reset)
+        end
+    end
 end
 pcall(function() UI.AddTab("Weather",drawMenu) end)
 
 nextBoltTimer = randf(Config.THUNDER_BOLT_MIN_INTERVAL, Config.THUNDER_BOLT_MAX_INTERVAL)
-gustNextTimer = randf(Config.GUST_MIN_INTERVAL, Config.GUST_MAX_INTERVAL)
+gustNextTimer = 0
 
 cleanupConnection = RunService.RenderStepped:Connect(function(dt)
     if Config.stopped then return end
     if rebuildMenu then
+        if rebuildMenu==true then
+            rebuildMenu=0.08
+        else
+            rebuildMenu=rebuildMenu-(dt or 0.016)
+        end
+    end
+    if rebuildMenu and rebuildMenu<=0 then
         rebuildMenu=false
         pcall(function()
             UI.RemoveTab("Weather")
@@ -1721,6 +2396,7 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
         saveDelay=saveDelay-(dt or 0.016)
         if saveDelay<=0 then flushSettings() end
     end
+    if not Config.Enabled and hidden then return end
     local camera = Workspace.CurrentCamera
     if not Config.Enabled or not camera then
         if hidden then return end
@@ -1748,6 +2424,12 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
         return
     end
 
+    if Config.Mode=="None" and not Config.stars and not Config.layerActive and not Config.GUST_ENABLED then
+        if flashSquare then flashSquare.Visible=false end
+        flashAge=-1
+        hideUnused(prevLines,prevCircles,prevTris)
+        return
+    end
     local cf=camera.CFrame
     local camPos=cf.Position
     local clampedDt = math.min(dt or 0.016, 0.1)
@@ -1779,7 +2461,9 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
     frameCenter = getPlayerPos(character) or camPos
 
 
-    if Config.Mode~="Fireflies" then updateGust(clampedDt) end
+    if Config.GUST_ENABLED or Config.Leaves or Config.Trails or (Config.Mode~="Fireflies" and Config.Mode~="None") then
+        updateGust(clampedDt)
+    end
 
     if Config.Mode ~= "Thunder" and (#activeBolts>0 or flashAge>=0) then
         if #activeBolts > 0 then activeBolts = {} end
@@ -1787,6 +2471,13 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
         flashAge = -1
     end
 
+    if Config.layerActive or gustActive then Config.layers(clampedDt) end
+    local view=Config.stars and camera.ViewportSize
+    if Config.stars and view then Config.starfall(clampedDt,view) end
+    if Config.Mode=="None" then
+        hideUnused(prevLines,prevCircles,prevTris)
+        return
+    end
     if snowy() then
         if #drops > 0 then clearDrops() end
         if #fireflies > 0 then clearFireflies() end
@@ -1816,6 +2507,6 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
         end
     end
 
-    distantWeather(camera,camPos,clampedDt)
+    if Config.Mode~="Thunder" or Config.thunderRain then distantWeather(camera,camPos,clampedDt) end
     hideUnused(prevLines, prevCircles, prevTris)
 end)
