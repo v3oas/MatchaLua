@@ -1,0 +1,1542 @@
+local INVERT_ALPHA = false
+local density, quality, landings = 1, "Balanced", true
+local size, visibility = 1.10, 0.85
+local function opacity(value)
+    value = math.clamp(value * visibility,0,1)
+    return INVERT_ALPHA and 1 - value or value
+end
+
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace  = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+
+if _G.WeatherCleanup then pcall(_G.WeatherCleanup) end
+
+local Config = {
+    Enabled = true,
+    Mode    = "Rain",
+
+    RAIN_COUNT       = 60,
+    RAIN_RADIUS      = 60,
+    RAIN_HEIGHT_MIN  = 30,
+    RAIN_HEIGHT_MAX  = 120,
+    RAIN_SPEED_MIN   = 45,
+    RAIN_SPEED_MAX   = 75,
+    RAIN_BASE_SPEED  = 60,
+    RAIN_LENGTH      = 2,
+    RAIN_ANGLE_X     = 1,
+    RAIN_ANGLE_Z     = 3,
+
+    SPLASH_DURATION  = 0.45,
+    SPLASH_SIZE      = 1,
+    SPLASH_SEGMENTS  = 6,
+
+    SNOW_COUNT       = 150,
+    SNOW_RADIUS      = 180,
+    SNOW_SPEED       = 14.0,
+    SNOW_HEIGHT_MIN  = 20,
+    SNOW_HEIGHT_MAX  = 80,
+    SNOW_DRIFT       = 0.4,
+
+    THUNDER_COUNT_MULT          = 1.5,
+    THUNDER_SPEED_MULT          = 1.5,
+    THUNDER_BOLT_MIN_INTERVAL   = 3.5,
+    THUNDER_BOLT_MAX_INTERVAL   = 7.5,
+    THUNDER_BOLT_HEIGHT         = 145,
+    THUNDER_BOLT_RADIUS         = 140,
+    THUNDER_FLASH_ENABLED       = false,
+    THUNDER_FLASH_DURATION      = 0.25,
+    THUNDER_FLASH_MAX_ALPHA     = 0.11,
+
+    GUST_ENABLED       = true,
+    GUST_AFFECTS_COUNT = true,
+    GUST_MIN_INTERVAL  = 8.0,
+    GUST_MAX_INTERVAL  = 25.0,
+    GUST_MIN_DURATION  = 2.0,
+    GUST_MAX_DURATION  = 6.0,
+    GUST_DIRECTION_X   = 15.0,
+    GUST_DIRECTION_Z   = 15.0,
+    GUST_SPEED_MULT    = 1.8,
+    GUST_COUNT_MULT    = 1.5,
+    GUST_FADE_DURATION = 1.0,
+
+    FIREFLY_COUNT       = 30,
+    FIREFLY_RADIUS = 26,
+
+    MAX_RENDER_DISTANCE = 400,
+}
+
+
+local OCCLUSION_INTERVAL = 0.085
+local SNOW_OCCLUSION_INTERVAL = 0.19
+local frameCenter, frameCamera
+local elapsed, hidden = 0, false
+local PI3 = math.pi / 3.0
+
+local drops             = {}
+local s_flakes          = {}
+local fireflies         = {}
+local activeBolts       = {}
+local nextBoltTimer     = 0
+local flashSquare       = nil
+local flashAge          = -1
+local lastCharacter     = nil
+local cleanupConnection
+
+local gustActive        = false
+local gustTimer         = 0
+local gustNextTimer     = 0
+local gustElapsed       = 0
+local gustIntensity     = 0
+local gustDirX          = 0
+local gustDirZ          = 0
+local gustSpeedMul      = 1.0
+local gustCountMul      = 1.0
+
+local LinePool    = {}
+local CirclePool  = {}
+local TriPool     = {}
+local activeLines   = 0
+local activeCircles = 0
+local activeTris    = 0
+
+local lineStyle,circleStyle,triStyle={},{},{}
+local function paint(item,style,color,alpha)
+    if style.color~=color then
+        item.Color=color
+        style.color=color
+    end
+    local value=math.floor(opacity(alpha)*255+0.5)
+    if style.alpha~=value then
+        item.Transparency=value/255
+        style.alpha=value
+    end
+    if not style.visible then
+        item.Visible=true
+        style.visible=true
+    end
+end
+
+local function getLine()
+    activeLines = activeLines + 1
+    local l = LinePool[activeLines]
+    if not l then
+        l = Drawing.new("Line")
+        LinePool[activeLines] = l
+        lineStyle[activeLines]={}
+    end
+    return l
+end
+
+local function getCircle()
+    activeCircles = activeCircles + 1
+    local c = CirclePool[activeCircles]
+    if not c then
+        c = Drawing.new("Circle")
+        c.NumSides = 12
+        c.Filled=true
+        c.Thickness=1
+        circleStyle[activeCircles]={}
+        CirclePool[activeCircles] = c
+    end
+    return c
+end
+
+local function getTri()
+    activeTris = activeTris + 1
+    local t = TriPool[activeTris]
+    if not t then
+        t = Drawing.new("Triangle")
+        t.Filled = true
+        triStyle[activeTris]={}
+        TriPool[activeTris] = t
+    end
+    return t
+end
+
+local function hideUnused(prevLines, prevCircles, prevTris)
+    for i = activeLines + 1, prevLines do
+        if LinePool[i] then LinePool[i].Visible = false; lineStyle[i].visible=false end
+    end
+    for i = activeCircles + 1, prevCircles do
+        if CirclePool[i] then CirclePool[i].Visible = false; circleStyle[i].visible=false end
+    end
+    for i = activeTris + 1, prevTris do
+        if TriPool[i] then TriPool[i].Visible = false; triStyle[i].visible=false end
+    end
+end
+
+local saveOnCleanup
+_G.WeatherCleanup = function()
+    if saveOnCleanup then saveOnCleanup() end
+    pcall(function()
+        if cleanupConnection then cleanupConnection:Disconnect() end
+    end)
+    pcall(function() UI.RemoveTab("Weather") end)
+    for _, l in ipairs(LinePool)   do pcall(function() l:Remove() end) end
+    for _, c in ipairs(CirclePool) do pcall(function() c:Remove() end) end
+    for _, t in ipairs(TriPool)    do pcall(function() t:Remove() end) end
+    for _, d in ipairs(drops) do
+        if d.Line then pcall(function() d.Line:Remove() end) end
+    end
+    if flashSquare then pcall(function() flashSquare:Remove() end) end
+    LinePool    = {}
+    CirclePool  = {}
+    TriPool     = {}
+    drops       = {}
+    s_flakes    = {}
+    fireflies   = {}
+    activeBolts = {}
+    flashSquare = nil
+    flashAge    = -1
+    gustActive  = false
+    gustTimer   = 0
+    gustNextTimer = 0
+    gustElapsed   = 0
+    gustIntensity = 0
+end
+
+local occlusionParams = RaycastParams.new()
+occlusionParams.FilterType = Enum.RaycastFilterType.Exclude
+occlusionParams.FilterDescendantsInstances = {}
+occlusionParams.IgnoreWater = true
+
+local groundParams = RaycastParams.new()
+groundParams.FilterType = Enum.RaycastFilterType.Exclude
+groundParams.FilterDescendantsInstances = {}
+groundParams.IgnoreWater = true
+
+local function randf(lo, hi)
+    return lo + math.random() * (hi - lo)
+end
+
+local root,rootChar,rootAt=nil,nil,0
+local function getPlayerPos(char)
+    if not char then root=nil; return frameCamera end
+    if char~=rootChar or not root or elapsed>=rootAt then
+        rootChar,rootAt=char,elapsed+0.35
+        root=char:FindFirstChild("HumanoidRootPart")
+            or char:FindFirstChild("Torso") or char:FindFirstChild("UpperTorso")
+    end
+    if root then
+        local pos=root.Position
+        if typeof(pos)=="Vector3" then return pos end
+        root=nil
+    end
+    return frameCamera
+end
+
+local function isHitVisible(hit)
+    if not hit or not hit.Instance then return true end
+    local inst = hit.Instance
+    if inst:IsA("Terrain") then return true end
+    if inst:IsA("BasePart") then
+        return inst.Transparency < 1
+    end
+    return true
+end
+
+local function raycastVisible(origin, direction, params)
+    local hit = Workspace:Raycast(origin, direction, params)
+    if not hit or isHitVisible(hit) then return hit end
+    local finish = origin + direction
+    local step = direction.Unit * 0.05
+    for i = 2, 16 do
+        if (finish - hit.Position).Magnitude <= 0.06 then return nil end
+        local start = hit.Position + step
+        hit = Workspace:Raycast(start, finish - start, params)
+        if not hit or isHitVisible(hit) then return hit end
+    end
+end
+
+local function advance(p, movement, dt, horizon)
+    local fall = -movement.Y
+    if fall <= 0 then
+        p.ProbeLeft = nil
+        p.Position = p.Position + movement
+        return
+    end
+    local sx, sz = movement.X / fall, movement.Z / fall
+    if not p.ProbeLeft or p.ProbeLeft < fall or
+       math.abs(sx - p.SlopeX) + math.abs(sz - p.SlopeZ) > 0.012 then
+        local span = math.max(1, horizon * randf(0.8, 1) / dt)
+        p.SlopeX, p.SlopeZ = sx, sz
+        p.ProbeLeft = fall * span
+        p.Impact = raycastVisible(p.Position, movement * span, groundParams)
+    end
+    local nextPos = p.Position + movement
+    if p.Impact and nextPos.Y <= p.Impact.Position.Y then return p.Impact end
+    p.ProbeLeft = p.ProbeLeft - fall
+    p.Position = nextPos
+end
+
+local function getGround(x, z, baseY)
+    return raycastVisible(
+        Vector3.new(x, baseY + 500, z),
+        Vector3.new(0, -2000, 0),
+        groundParams
+    )
+end
+
+local function isOccluded(target, camera)
+    local origin = frameCamera
+    local direction = target - origin
+    local mag       = direction.Magnitude
+    if mag <= 0 then return false end
+
+    local hit = raycastVisible(origin, direction, occlusionParams)
+    if not hit then return false end
+
+    return (hit.Position - origin).Magnitude < mag - 0.1
+end
+
+local COL_SNOW_ARM  = Color3.fromRGB(200, 220, 255)
+local COL_SNOW_CORE = Color3.fromRGB(255, 255, 255)
+local COL_SNOW_LAND = Color3.fromRGB(210, 228, 255)
+local COL_RAIN      = Color3.fromRGB(161, 199, 232)
+local COL_SPLASH    = Color3.fromRGB(199, 227, 255)
+local COL_BOLT_CORE = Color3.fromRGB(255, 255, 255)
+local COL_FIREFLY_CORE = Color3.fromRGB(255, 255, 200)
+
+local function stroke(a,b,color,width,alpha)
+    local l = getLine()
+    local st=lineStyle[activeLines]
+    l.From,l.To=a,b
+    if st.width~=width then l.Thickness=width; st.width=width end
+    paint(l,st,color,alpha)
+end
+
+local function dot(pos,r,color,alpha)
+    local c=getCircle()
+    local st=circleStyle[activeCircles]
+    local radius=math.max(0.7,math.floor(r*16+0.5)/16)
+    c.Position=pos
+    if st.radius~=radius then c.Radius=radius; st.radius=radius end
+    paint(c,st,color,alpha)
+end
+
+local rose = Color3.fromRGB(255,161,192)
+local blush = Color3.fromRGB(255,222,229)
+local function petal(sc,r,spin,alpha)
+    local dx,dy = math.cos(spin)*r, math.sin(spin)*r
+    local fold = 0.18 + 0.52 * math.abs(math.cos(spin*1.7))
+    local tip = Vector2.new(sc.X+dx,sc.Y+dy)
+    local base = Vector2.new(sc.X-dx,sc.Y-dy)
+    for side=-1,1,2 do
+        local t = getTri()
+        t.PointA, t.PointB = base,tip
+        t.PointC = Vector2.new(sc.X+dx*0.2-dy*fold*side,sc.Y+dy*0.2+dx*fold*side)
+        paint(t,triStyle[activeTris],side==1 and rose or blush,alpha)
+    end
+end
+
+local function drawSnowflakeShape(cx, cy, r, angle, alpha)
+
+    for i = 0, 2 do
+        local a = angle + i * PI3
+        local ca, sa = math.cos(a), math.sin(a)
+        stroke(Vector2.new(cx-ca*r,cy-sa*r),Vector2.new(cx+ca*r,cy+sa*r),COL_SNOW_ARM,1,alpha*0.86)
+    end
+
+    if r > 6 and quality=="High" then
+        local bl = r * 0.42
+        for i = 0, 5 do
+            local a = angle + i * PI3
+            local ca, sa = math.cos(a), math.sin(a)
+            local bx = cx + ca * r * 0.55
+            local by = cy + sa * r * 0.55
+
+            for b = -1, 1, 2 do
+                local ba = a + b * PI3
+                stroke(Vector2.new(bx,by),Vector2.new(bx+math.cos(ba)*bl,by+math.sin(ba)*bl),COL_SNOW_ARM,1,alpha*0.86)
+            end
+        end
+    end
+
+    dot(Vector2.new(cx,cy),math.max(1,r*0.22),COL_SNOW_CORE,alpha)
+end
+
+local function snowy()
+    return Config.Mode == "Snow" or Config.Mode == "Blizzard" or Config.Mode == "Petals"
+end
+
+local function tune()
+    local mode = Config.Mode
+    local fine, storm, petals = mode=="Drizzle", mode=="Blizzard", mode=="Petals"
+    local factor = density * (quality=="Low" and 0.65 or 0.94)
+    Config.RAIN_COUNT = math.floor(factor * (fine and 44 or 60))
+    Config.RAIN_RADIUS = fine and 34 or 48
+    Config.RAIN_LENGTH = fine and 1.45 or 3.1
+    Config.RAIN_SPEED_MIN = fine and 25 or 45
+    Config.RAIN_SPEED_MAX = fine and 39 or 75
+    Config.RAIN_HEIGHT_MIN = fine and 10 or 16
+    Config.RAIN_HEIGHT_MAX = fine and 32 or 58
+    Config.SPLASH_SIZE = fine and 0.36 or 0.68
+    Config.SPLASH_DURATION = fine and 0.23 or 0.34
+    Config.SPLASH_SEGMENTS = quality=="High" and 16 or 10
+    Config.SNOW_COUNT = math.floor(factor * (petals and 76 or storm and 185 or 130))
+    Config.SNOW_RADIUS = petals and 34 or storm and 54 or 55
+    Config.SNOW_SPEED = petals and 5 or storm and 24 or 12
+    Config.SNOW_HEIGHT_MIN = petals and 7 or 14
+    Config.SNOW_HEIGHT_MAX = petals and 21 or 38
+    Config.SNOW_DRIFT = petals and 1.6 or storm and 3 or 0.85
+    Config.FIREFLY_COUNT = math.max(20,math.floor(36 * factor))
+end
+tune()
+
+local function updateGust(dt)
+    if not Config.GUST_ENABLED then
+        gustActive = false
+        gustTimer = 0
+        gustElapsed = 0
+        gustIntensity = 0
+        return
+    end
+
+    if gustActive then
+        gustElapsed = gustElapsed + dt
+        gustTimer = gustTimer - dt
+        if gustTimer <= 0 then
+            gustActive = false
+            gustIntensity = 0
+            gustElapsed = 0
+            gustNextTimer = randf(Config.GUST_MIN_INTERVAL, Config.GUST_MAX_INTERVAL)
+        else
+
+            local fade = Config.GUST_FADE_DURATION
+            if fade < 0.01 then fade = 0.01 end
+            local fadeInFrac  = math.min(1.0, gustElapsed / fade)
+            local fadeOutFrac = math.min(1.0, gustTimer / fade)
+            gustIntensity = math.min(fadeInFrac, fadeOutFrac)
+        end
+    else
+        gustNextTimer = gustNextTimer - dt
+        if gustNextTimer <= 0 then
+
+            gustActive = true
+            gustTimer = randf(Config.GUST_MIN_DURATION, Config.GUST_MAX_DURATION)
+            gustElapsed = 0
+            gustDirX = randf(-Config.GUST_DIRECTION_X, Config.GUST_DIRECTION_X)
+            gustDirZ = randf(-Config.GUST_DIRECTION_Z, Config.GUST_DIRECTION_Z)
+            gustSpeedMul = randf(1.0, Config.GUST_SPEED_MULT)
+            gustCountMul = randf(1.0, Config.GUST_COUNT_MULT)
+        end
+    end
+end
+
+local forwardX, forwardZ, viewX, viewY, viewZ
+
+local tanX,tanY,fovAt,fovCamera=nil,nil,0,nil
+local function readFov(camera) return camera.FieldOfView end
+local function updateBounds(camera)
+    if elapsed<fovAt and camera==fovCamera then return end
+    fovCamera,fovAt=camera,elapsed+0.2
+    local ok,degrees=pcall(readFov,camera)
+    local view=camera.ViewportSize
+    tanX=nil
+    if ok and type(degrees)=="number" and degrees>0 and degrees<175 and view and view.Y>0 then
+        tanY=math.tan(math.rad(degrees)*0.5)*1.09
+        tanX=tanY*view.X/view.Y
+    end
+end
+local fast,px,py,pz,hx,hy,focus,upX,upY,upZ
+local function prepareProjection(cam)
+    fast=false
+    if not tanX or not forwardX then return end
+    local view=cam.ViewportSize
+    if not view or view.Y<=0 or view.X<=0 then return end
+    px,py,pz=frameCamera.X,frameCamera.Y,frameCamera.Z
+    hx,hy=view.X*0.5,view.Y*0.5
+    focus=hy*1.09/tanY
+    upX,upY,upZ=-forwardX*viewY,forwardX*viewX+forwardZ*viewZ,-forwardZ*viewY
+    local offset=hy*0.55
+    local probe=frameCamera+Vector3.new(viewX-forwardZ*offset/focus,viewY,viewZ+forwardX*offset/focus)*24
+    local sc,ok=WorldToScreen(probe)
+    fast=ok and sc and math.abs(sc.X-hx-offset)<0.8 and math.abs(sc.Y-hy)<0.8
+end
+
+local function screenXYZ(x,y,z)
+    local depth=x*viewX+y*viewY+z*viewZ
+    if depth<=0.05 then return nil,false end
+    local k=focus/depth
+    local u=(z*forwardX-x*forwardZ)*k
+    local v=(x*upX+y*upY+z*upZ)*k
+    if math.abs(u)>hx or math.abs(v)>hy then return nil,false end
+    return Vector2.new(hx+u,hy-v),true
+end
+
+local function project(p)
+    if not fast then return WorldToScreen(p) end
+    return screenXYZ(p.X-px,p.Y-py,p.Z-pz)
+end
+
+local function inFront(dx,dy,dz)
+    if not viewX then return true end
+    local depth=dx*viewX+dy*viewY+dz*viewZ
+    if depth<=0 then return false end
+    if not forwardX then return true end
+    if not fast or not tanX then return math.abs(dx*forwardZ-dz*forwardX)<depth*5 end
+    if math.abs(dx*forwardZ-dz*forwardX)>depth*tanX then return false end
+    local along=dx*forwardX+dz*forwardZ
+    return math.abs(dy*(viewX*forwardX+viewZ*forwardZ)-along*viewY)<=depth*tanY
+end
+local function scatter(p,radius)
+    local center=frameCenter
+    local r=math.min(radius,math.max(8,Config.MAX_RENDER_DISTANCE*0.8))
+    local width=2*r
+    if not p.homeX or p.span~=r then
+        p.span=r
+        p.homeX=center.X+width*((p.slot*0.754877666)%1-0.5)
+        p.homeZ=center.Z+width*((p.slot*0.569840291)%1-0.5)
+    end
+    local dx=(p.homeX-center.X+r)%width-r
+    local dz=(p.homeZ-center.Z+r)%width-r
+    p.homeX,p.homeZ=center.X+dx,center.Z+dz
+    p.originY=center.Y
+    local jitter=r*0.105
+    return p.homeX+randf(-jitter,jitter),p.homeZ+randf(-jitter,jitter)
+end
+
+local recycleBudget=0
+local function outside(p,radius)
+    if not frameCenter then return false end
+    local r=math.min(radius,math.max(8,Config.MAX_RENDER_DISTANCE*0.8))
+    return p.span~=r or math.abs(p.homeX-frameCenter.X)>r
+        or math.abs(p.homeZ-frameCenter.Z)>r
+        or math.abs(p.originY-frameCenter.Y)>65
+end
+
+local function createFlake(i) return {slot=i} end
+
+local function spawnFlake(f,seed)
+    local center = frameCenter
+    if not center then return end
+    local x,z=scatter(f,Config.SNOW_RADIUS)
+    if Config.Mode=="Blizzard" then x = x - 12 end
+
+    local ground  = getGround(x, z, center.Y)
+    local groundY = ground and ground.Position.Y or center.Y
+
+    local h=randf(Config.SNOW_HEIGHT_MIN,Config.SNOW_HEIGHT_MAX)
+    if seed then h=1+h*((f.slot*0.618034)%1) end
+    f.Position=Vector3.new(x,groundY+h,z)
+    f.floorLimit=groundY-8
+
+    f.SpeedMul      = randf(0.7, 1.3)
+    f.DriftX        = randf(-Config.SNOW_DRIFT, Config.SNOW_DRIFT)
+    f.DriftZ        = randf(-Config.SNOW_DRIFT, Config.SNOW_DRIFT)
+    f.Spin          = randf(0, math.pi * 2)
+    f.SpinVel       = randf(0.8, 2.8) * (math.random() > 0.5 and 1 or -1)
+    f.Size          = randf(0.14, 0.40)
+    f.Landed        = false
+    f.LandTimer     = 0
+    f.LandDuration  = 0
+    f.CachedOccluded = false
+    f.CheckAt = nil
+    f.ProbeLeft, f.Impact = nil, nil
+end
+
+local function projectParticle(f)
+    if f.CachedOccluded and f.CheckAt and elapsed < f.CheckAt then return nil, false end
+    return project(f.Position)
+end
+
+local function canSee(f, pos, camera)
+    if not f.CheckAt or elapsed >= f.CheckAt then
+        f.CheckAt = elapsed + SNOW_OCCLUSION_INTERVAL
+        f.CachedOccluded = isOccluded(pos, camera)
+    end
+    return not f.CachedOccluded
+end
+
+local function tickSnow(dt, camPos, camera)
+    local maxRenderSqr = Config.MAX_RENDER_DISTANCE * Config.MAX_RENDER_DISTANCE
+    local fadeLimit = (Config.SNOW_RADIUS * 1.45)^2
+
+    local gi = gustIntensity
+    local snowSpeedMul = 1.0 + (gustSpeedMul - 1.0) * gi
+    local gustDriftX = 0
+    local gustDriftZ = 0
+    if gi > 0 then
+        local gustStrength = (gustSpeedMul - 1.0) * 8 * gi
+        gustDriftX = math.tan(math.rad(gustDirX)) * gustStrength
+        gustDriftZ = math.tan(math.rad(gustDirZ)) * gustStrength
+    end
+
+    for _, f in ipairs(s_flakes) do
+        if not f.Position or outside(f,Config.SNOW_RADIUS) then
+            if recycleBudget>0 then
+                recycleBudget=recycleBudget-1
+                spawnFlake(f,true)
+            end
+        else
+
+            if not f.Landed then
+                local fallSpeed = Config.SNOW_SPEED * f.SpeedMul * snowSpeedMul
+                local wind = Config.Mode=="Blizzard" and 14 or Config.Mode=="Petals" and 2 or 0
+                local movement = Vector3.new(
+                    (wind + f.DriftX + gustDriftX) * dt,
+                    -fallSpeed * dt,
+                    (f.DriftZ + gustDriftZ) * dt
+                )
+                local hit = advance(f, movement, dt, 0.48)
+                if hit then
+                    f.Position = hit.Position + hit.Normal * 0.035
+                    f.CheckAt = nil
+                    f.Landed = true
+                    f.LandDuration = landings and randf(0.42,0.82) or 0
+                    f.LandTimer = f.LandDuration
+                else
+                    f.Spin = f.Spin + f.SpinVel * dt
+                    if f.Position.Y <= f.floorLimit then spawnFlake(f) end
+                end
+            else
+
+                f.LandTimer = f.LandTimer - dt
+                if f.LandTimer <= 0 then
+                    spawnFlake(f)
+                end
+            end
+
+            local dx = f.Position.X - camPos.X
+            local dy = f.Position.Y - camPos.Y
+            local dz = f.Position.Z - camPos.Z
+            local distSqr = dx*dx + dy*dy + dz*dz
+
+            if distSqr <= maxRenderSqr and distSqr < fadeLimit and inFront(dx,dy,dz) then
+                local sc, onScreen = projectParticle(f)
+                if onScreen then
+                    if canSee(f, f.Position, camera) then
+                        local dist = math.sqrt(distSqr)
+                        local screen_r = size * math.clamp(f.Size * 185 / (dist + 4), 1.65, 6)
+                        local alpha = math.min(1,(1 - distSqr / fadeLimit) * 1.45)
+                        if alpha > 1.0 then alpha = 1.0 end
+
+                        local petals = Config.Mode == "Petals"
+                        if f.Landed then
+                            local life = f.LandTimer / math.max(f.LandDuration,0.001)
+                            local settle = 1 - life
+                            alpha = alpha * life * life
+                            screen_r = screen_r * (0.6 + 0.4 * life)
+                            if petals and alpha > 0.025 then
+                                petal(sc,screen_r*2,f.Spin+settle*0.4,alpha)
+                            elseif alpha > 0.025 then
+                                dot(sc,screen_r,COL_SNOW_CORE,alpha*0.8)
+                                if quality~="Low" and dist<36 then
+                                    dot(sc,screen_r*(1.5+settle*2),COL_SNOW_LAND,alpha*0.19)
+                                end
+                            end
+                        elseif alpha >= 0.02 then
+                            if petals then
+                                petal(sc,math.clamp(screen_r*2.5,1.5,10),f.Spin,alpha)
+                            elseif screen_r > 4.2 and quality~="Low" then
+                                drawSnowflakeShape(sc.X,sc.Y,math.min(8,screen_r),f.Spin,alpha)
+                            else
+                                dot(sc,screen_r,COL_SNOW_CORE,alpha*0.89)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local rainDir
+local function spawnPosition(drop,seed)
+    local center = frameCenter
+    if not center then return end
+
+    local dyAbs = math.max(0.01,math.abs(rainDir.Y))
+
+    local targetX,targetZ=scatter(drop,Config.RAIN_RADIUS)
+
+    local spawnH = randf(Config.RAIN_HEIGHT_MIN, Config.RAIN_HEIGHT_MAX)
+
+    if seed then spawnH=1+spawnH*((drop.slot*0.618034)%1) end
+    local offsetDist = spawnH / dyAbs
+    local spawnX = targetX - rainDir.X * offsetDist
+    local spawnZ = targetZ - rainDir.Z * offsetDist
+
+    local ground  = getGround(spawnX, spawnZ, center.Y)
+    local groundY = ground and ground.Position.Y or center.Y
+
+    drop.floorLimit=groundY-8
+    return Vector3.new(spawnX, groundY + spawnH, spawnZ)
+end
+
+local function createDrop(i)
+    local line = Drawing.new("Line")
+    line.Color        = COL_RAIN
+    local strength = randf(0.77,1)
+    line.Transparency = opacity(strength)
+    line.Thickness    = 1
+    line.Visible      = false
+
+    local drop = {slot=i,
+
+        Line          = line,
+        Strength      = strength,
+
+        SpeedMul      = randf(Config.RAIN_SPEED_MIN, Config.RAIN_SPEED_MAX) / Config.RAIN_BASE_SPEED,
+        SplashAge     = -1,
+        SplashPosition = nil,
+        SplashNormal   = nil,
+        CachedOccluded  = false,
+
+        Showing = false,
+    }
+    drop.Position=spawnPosition(drop,true)
+    return drop
+end
+
+local function respawn(drop,seed)
+    drop.ProbeLeft, drop.Impact, drop.CheckAt = nil, nil, nil
+    drop.Position = spawnPosition(drop,seed)
+
+    drop.SpeedMul = randf(Config.RAIN_SPEED_MIN, Config.RAIN_SPEED_MAX) / Config.RAIN_BASE_SPEED
+end
+
+local function startSplash(drop, hit)
+    if not landings then return end
+    if hit.Normal.Y < 0.5 then return end
+
+    drop.SplashPosition = hit.Position + hit.Normal * 0.02
+    drop.SplashNormal   = hit.Normal
+    drop.SplashAge      = 0
+    drop.SplashCheck = 0
+    drop.Right = nil
+end
+
+local splashBudget = 0
+local points,rings={},{}
+local function updateSplash(drop, dt, camera)
+    if drop.SplashAge < 0 then return end
+
+    drop.SplashAge = drop.SplashAge + dt
+    local alpha = drop.SplashAge / Config.SPLASH_DURATION
+
+    if alpha >= 1 then
+        drop.SplashAge = -1
+        return
+    end
+
+    if not landings or splashBudget<=0 then return end
+    local center = drop.SplashPosition
+    local diff = center - frameCamera
+    if not inFront(diff.X,diff.Y,diff.Z) then return end
+    local dist = diff.Magnitude
+    if dist > 65 or dist > Config.MAX_RENDER_DISTANCE then return end
+    local centerScreen, centerVisible = project(center)
+    if not centerVisible then return end
+    if elapsed >= drop.SplashCheck then
+        drop.SplashHidden = isOccluded(center, camera)
+        drop.SplashCheck = elapsed + 0.09
+    end
+    if drop.SplashHidden then return end
+    splashBudget = splashBudget - 1
+    local fade = (1-alpha)^1.6 * math.min(1,(65-dist)/28)
+    if fade<0.04 then return end
+    local radius=Config.SPLASH_SIZE*size*(1-(1-alpha)^2)
+    local pixels=radius*(fast and focus or 600)/math.max(0.1,dist)
+    if quality=="Low" or dist>39 or pixels<2.4 then
+        dot(centerScreen,size*(1.45-alpha*0.5),COL_SPLASH,fade*0.68)
+        return
+    end
+    if not drop.Right then
+        local normal = drop.SplashNormal
+        drop.Right = normal:Cross(Vector3.new(1,0,0)).Unit
+        drop.Forward = normal:Cross(drop.Right).Unit
+        drop.Phase = randf(0,6.283)
+    end
+    local right, forward = drop.Right * radius, drop.Forward * radius
+    if dist < 23 and alpha < 0.58 and Config.Mode~="Drizzle" then
+        local u = alpha / 0.58
+        local lateral = right*math.cos(drop.Phase) + forward*math.sin(drop.Phase)
+        for side=-1,1,2 do
+            local pos = center + lateral*side + drop.SplashNormal*((1+side*0.24)*u*(1-u))
+            local p,ok = project(pos)
+            if ok then dot(p,0.95,COL_SNOW_CORE,(1-u)*0.65) end
+        end
+    end
+    local segments=math.min(Config.SPLASH_SEGMENTS,pixels<7 and 6 or pixels<15 and 10 or 16)
+    local ring=rings[segments]
+    if not ring then
+        ring={{},{}}
+        rings[segments]=ring
+        for i=1,segments do
+            local angle=i*math.pi*2/segments
+            ring[1][i],ring[2][i]=math.cos(angle),math.sin(angle)
+        end
+    end
+    local cosRing,sinRing=ring[1],ring[2]
+
+    local a,av = project(center+right)
+    local b,bv = project(center+forward)
+    if dist>8 and av and bv then
+        local x,y=centerScreen.X,centerScreen.Y
+        local rx,ry=a.X-x,a.Y-y
+        local fx,fy=b.X-x,b.Y-y
+        local major=math.max(rx*rx+ry*ry,fx*fx+fy*fy)
+        if major>0 and math.abs(rx*fy-ry*fx)^2<major*0.64 then
+            if fx*fx+fy*fy>rx*rx+ry*ry then rx,ry,fx,fy=fx,fy,rx,ry end
+            local k=math.sqrt((rx*rx+ry*ry+fx*fx+fy*fy)/major)
+            stroke(Vector2.new(x-rx*k,y-ry*k),Vector2.new(x+rx*k,y+ry*k),COL_SPLASH,1,fade*0.68)
+            return
+        end
+        for i=1,segments do
+            local c,s=cosRing[i],sinRing[i]
+            points[i]=Vector2.new(x+rx*c+fx*s,y+ry*c+fy*s)
+        end
+    else
+        for i=1,segments do
+            local sp,v=project(center+right*cosRing[i]+forward*sinRing[i])
+            points[i]=v and sp or nil
+        end
+    end
+
+    for i=1,segments do
+        local a,b = points[i],points[i%segments+1]
+        if a and b then stroke(a,b,COL_SPLASH,1,fade*0.72) end
+    end
+end
+
+local ensureDropsCount
+local function tickRain(dt, camPos, camera, target)
+    splashBudget = quality=="High" and 18 or 10
+
+    local gi = gustIntensity
+    local angleX = Config.RAIN_ANGLE_X + gustDirX * gi
+    local angleZ = Config.RAIN_ANGLE_Z + gustDirZ * gi
+    local speedMul = (Config.Mode == "Thunder") and Config.THUNDER_SPEED_MULT or 1.0
+    speedMul = speedMul * (1.0 + (gustSpeedMul - 1.0) * gi)
+
+    rainDir = Vector3.new(
+        math.tan(math.rad(angleX)),
+        -1,
+        math.tan(math.rad(angleZ))
+    ).Unit
+    ensureDropsCount(target)
+    local rainOffset = rainDir * (Config.RAIN_LENGTH * size)
+    local maxRenderSqr = Config.MAX_RENDER_DISTANCE * Config.MAX_RENDER_DISTANCE
+
+    for _, drop in ipairs(drops) do
+        local show = false
+        if not drop.Position or outside(drop,Config.RAIN_RADIUS) then
+            if frameCenter and recycleBudget>0 then
+                recycleBudget=recycleBudget-1
+                respawn(drop,true)
+            end
+        else
+            local movement = rainDir * (Config.RAIN_BASE_SPEED * drop.SpeedMul * speedMul * dt)
+            local hit = advance(drop, movement, dt, 0.29)
+            if hit or drop.Position.Y <= drop.floorLimit then
+                if hit then startSplash(drop, hit) end
+                respawn(drop)
+            else
+                local top = drop.Position
+                local dx, dy, dz = top.X - camPos.X, top.Y - camPos.Y, top.Z - camPos.Z
+                if inFront(dx,dy,dz) and dx*dx + dy*dy + dz*dz <= maxRenderSqr and
+                   not (drop.CachedOccluded and drop.CheckAt and elapsed<drop.CheckAt) then
+                    local a, visible = project(top)
+                    if visible then
+                        local bottom = top + rainOffset
+                        if drop.Impact and bottom.Y < drop.Impact.Position.Y then bottom = drop.Impact.Position end
+                        local b, inView = project(bottom)
+                        if inView then
+                            if not drop.CheckAt or elapsed >= drop.CheckAt then
+                                drop.CheckAt = elapsed + OCCLUSION_INTERVAL
+                                drop.CachedOccluded = isOccluded((top + bottom) * 0.5, camera)
+                            end
+                            if not drop.CachedOccluded then
+                                if drop.LastSize~=size or drop.LastVisibility~=visibility then
+                                    drop.Line.Thickness = math.max(1,math.floor(size * (Config.Mode=="Drizzle" and 1.1 or 1.6)+0.5))
+                                    drop.Line.Transparency = opacity(drop.Strength)
+                                    drop.LastSize, drop.LastVisibility = size, visibility
+                                end
+                                drop.Line.From, drop.Line.To = a, b
+                                show = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if show ~= drop.Showing then
+            drop.Line.Visible = show
+            drop.Showing = show
+        end
+        if drop.SplashAge >= 0 then updateSplash(drop, dt, camera) end
+    end
+end
+
+local corona = Color3.fromRGB(106,143,255)
+local filament = Color3.fromRGB(187,215,255)
+local function channel(a,b,depth,bend,offset)
+    local path = {a, offset=offset, blocked={}, refresh=0}
+    local function split(p,q,n,r)
+        if n==0 then path[#path+1]=q return end
+        local m = (p+q)*0.5 + Vector3.new(randf(-r,r),0,randf(-r,r))
+        split(p,m,n-1,r*0.55)
+        split(m,q,n-1,r*0.55)
+    end
+    split(a,b,depth,bend)
+    return path
+end
+
+local function spawnBolt(playerPos)
+    local angle = randf(0,math.pi*2)
+    local dx,dz = math.cos(angle),math.sin(angle)
+    local look = Workspace.CurrentCamera.CFrame.LookVector
+    if look then
+        local len = math.sqrt(look.X^2+look.Z^2)
+        if len>0.1 then
+            local yaw = randf(-0.56,0.56)
+            dx = (look.X*math.cos(yaw)-look.Z*math.sin(yaw))/len
+            dz = (look.Z*math.cos(yaw)+look.X*math.sin(yaw))/len
+        end
+    end
+    local distance = randf(80,Config.THUNDER_BOLT_RADIUS)
+    local x,z = playerPos.X+dx*distance, playerPos.Z+dz*distance
+    local ground = getGround(x,z,playerPos.Y)
+    local foot = ground and ground.Position or Vector3.new(x,playerPos.Y,z)
+
+    if (foot-frameCamera).Magnitude > Config.MAX_RENDER_DISTANCE then return nil end
+    local top = foot + Vector3.new(randf(-28,28),Config.THUNDER_BOLT_HEIGHT,randf(-28,28))
+    local main = channel(top,foot,quality=="Low" and 4 or 5,22,0)
+    local paths = {main}
+    local forks = quality=="High" and 5 or quality=="Low" and 1 or 3
+    for i=1,forks do
+        local idx = math.random(math.floor(#main*0.42),math.floor(#main*0.91))
+        local root = main[idx]
+        local reach = randf(10,28) * (i%2==0 and -1 or 1)
+        local tip = root + Vector3.new(-dz*reach,-randf(9,36),dx*reach)
+        if tip.Y<foot.Y+2 then tip=Vector3.new(tip.X,foot.Y+2,tip.Z) end
+        paths[#paths+1] = channel(root,tip,3,4.5,(idx-1)/(#main-1))
+    end
+    return {paths=paths,age=0,foot=foot}
+end
+
+local function drawBolt(bolt,dt,camera)
+    if (bolt.foot-frameCamera).Magnitude > Config.MAX_RENDER_DISTANCE then return false end
+    bolt.age = bolt.age + dt
+    local age = bolt.age
+    if age>=0.46 then return false end
+    local light = (1-math.max(0,age-0.055)/0.405)^2
+    for j,path in ipairs(bolt.paths) do
+        local main = j==1
+        local growth = math.clamp((age-path.offset*0.055)/(main and 0.055 or 0.075),0,1)
+        local refresh = elapsed>=path.refresh
+        if refresh then path.refresh = elapsed+0.09 end
+        local prev,ok = project(path[1])
+        for i=2,1+math.floor(growth*(#path-1)) do
+            local cur,visible = project(path[i])
+            if visible and ok then
+                if refresh or path.blocked[i]==nil then
+                    path.blocked[i] = isOccluded((path[i]+path[i-1])*0.5,camera)
+                end
+                if not path.blocked[i] then
+                    local t = (i-1)/(#path-1)
+                    local a = light * (main and 1 or (1-t*0.86)*0.74)
+                    if main and quality~="Low" then stroke(prev,cur,corona,math.floor(9*size+0.5),a*0.23) end
+                    if main or quality=="High" then stroke(prev,cur,filament,main and 5 or 2,a*0.55) end
+                    stroke(prev,cur,COL_BOLT_CORE,main and math.max(2,math.floor(2.5*size+0.5)) or 1,a)
+                end
+            end
+            prev,ok = cur,visible
+        end
+    end
+    return true
+end
+
+local function triggerFlash()
+    if not Config.THUNDER_FLASH_ENABLED then return end
+    if not flashSquare then
+        flashSquare = Drawing.new("Square")
+        flashSquare.Filled = true
+        flashSquare.Color = Color3.fromRGB(255, 255, 255)
+        flashSquare.Transparency = 1
+        flashSquare.Visible = false
+    end
+    flashAge = 0
+end
+
+local function updateFlash(dt, viewportSize)
+    if flashAge < 0 then return end
+    flashAge = flashAge + dt
+    if not Config.THUNDER_FLASH_ENABLED or flashAge >= Config.THUNDER_FLASH_DURATION then
+        flashSquare.Visible = false
+        flashAge = -1
+        return
+    end
+    local t = flashAge / Config.THUNDER_FLASH_DURATION
+
+    local alpha = (1 - t) * Config.THUNDER_FLASH_MAX_ALPHA
+    flashSquare.Size       = viewportSize
+    flashSquare.Position   = Vector2.new(0, 0)
+    flashSquare.Transparency = opacity(alpha)
+    flashSquare.Visible    = true
+end
+
+local function tickThunder(dt, camPos, camera, target)
+
+    tickRain(dt, camPos, camera, target)
+
+    nextBoltTimer = nextBoltTimer - dt
+    if nextBoltTimer <= 0 then
+        local playerPos = frameCenter
+        if playerPos then
+            local strike = spawnBolt(playerPos)
+            if strike then
+                activeBolts[#activeBolts + 1] = strike
+                triggerFlash()
+            end
+        end
+        nextBoltTimer = randf(Config.THUNDER_BOLT_MIN_INTERVAL, Config.THUNDER_BOLT_MAX_INTERVAL)
+    end
+
+    for i = #activeBolts, 1, -1 do
+        local alive = drawBolt(activeBolts[i], dt, camera)
+        if not alive then
+            table.remove(activeBolts, i)
+        end
+    end
+
+    updateFlash(dt, camera.ViewportSize)
+end
+
+local honey = Color3.fromRGB(255,183,56)
+local lime = Color3.fromRGB(197,255,104)
+local gold = Color3.fromRGB(255,226,109)
+local flyAnchor
+local flyBaseY, flyTargetY, nextFloorCheck
+local floorRay = Vector3.new(0,-96,0)
+
+local function flightLevel(center,dt)
+    if not flyAnchor then
+        flyAnchor=center
+        nextFloorCheck=0
+        flyBaseY,flyTargetY=nil,nil
+    end
+    if elapsed>=nextFloorCheck then
+        nextFloorCheck=elapsed+0.2
+        local floor=raycastVisible(center,floorRay,groundParams)
+        if floor then
+            flyTargetY=floor.Position.Y+3
+        elseif not flyTargetY or math.abs(center.Y-flyTargetY)>96 then
+            flyTargetY=center.Y
+        end
+        if not flyBaseY or math.abs(flyTargetY-flyBaseY)>24 then
+            flyBaseY=flyTargetY
+        end
+    end
+    flyBaseY=flyBaseY+(flyTargetY-flyBaseY)*math.min(1,dt*5)
+    return flyBaseY
+end
+local function createFirefly(i)
+    local width = Config.FIREFLY_RADIUS * 2
+    return {
+        x = ((i*0.754877666)%1-0.5)*width,
+        z = ((i*0.569840291)%1-0.5)*width,
+        height = randf(-0.65,5.4),
+        phase = randf(0,6.283),
+        rate = randf(0.52,1.14),
+        pulse = randf(1.4,2.85),
+        radius = randf(1.45,2.35),
+        color = i%5==0 and lime or i%3==0 and honey or gold,
+        check = 0
+    }
+end
+
+local function tickFireflies(dt,camPos,camera)
+    local center=frameCenter
+    if not center then return end
+    local cy=flightLevel(center,dt)
+    local radius=Config.FIREFLY_RADIUS
+    local width=radius*2
+    local cx,cz=center.X,center.Z
+    local ox,oz=flyAnchor.X-cx,flyAnchor.Z-cz
+    local ax,ay,az=cx-camPos.X,cy-camPos.Y,cz-camPos.Z
+    local low,high=quality=="Low",quality=="High"
+    local sin,cos=math.sin,math.cos
+    local maxRange=Config.MAX_RENDER_DISTANCE^2
+    for _,f in ipairs(fireflies) do
+        local t=elapsed*f.rate+f.phase
+        local x=(ox+f.x+1.85*sin(t)+radius)%width-radius
+        local z=(oz+f.z+1.65*cos(t*0.78)+radius)%width-radius
+        local edge=radius-math.max(math.abs(x),math.abs(z))
+        local dx,dz=ax+x,az+z
+        if edge>0.08 and (not viewX or dx*viewX+dz*viewZ+ay*viewY > -7*math.abs(viewY)) then
+            local y=f.height+0.72*sin(t*1.42)
+            local dy=ay+y
+            local dist2=dx*dx+dy*dy+dz*dz
+            if dist2>0.36 and dist2<maxRange and inFront(dx,dy,dz) then
+                local pos,sc,visible
+                if fast then
+                    sc,visible=screenXYZ(dx,dy,dz)
+                else
+                    pos=Vector3.new(cx+x,cy+y,cz+z)
+                    sc,visible=WorldToScreen(pos)
+                end
+                if visible then
+                    if elapsed>=f.check or not f.lastSeen or elapsed-f.lastSeen>0.08 then
+                        f.blocked=isOccluded(pos or Vector3.new(cx+x,cy+y,cz+z),camera)
+                        f.check=elapsed+(low and 0.28 or 0.18)+0.045*f.rate
+                    end
+                    f.lastSeen=elapsed
+                    if not f.blocked then
+                        local pulse=0.5+0.5*sin(elapsed*f.pulse+f.phase)
+                        local light=(0.44+0.56*pulse*pulse)*math.min(1,edge/3,dist2/4)
+                        local r=size*f.radius*math.clamp(24/(math.sqrt(dist2)+6),0.72,1.72)
+                        if high and light>0.55 then dot(sc,r*5.2,f.color,light*0.085) end
+                        if not low then dot(sc,r*(2.35+0.7*pulse),f.color,light*0.27) end
+                        dot(sc,r,f.color,light)
+                        if not low and r>1.5 then dot(sc,r*0.53,COL_FIREFLY_CORE,light) end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local field = {}
+local fieldRange, fieldMode
+local fieldCredits=0
+local function distantWeather(camera,cam,dt)
+    local limit=Config.MAX_RENDER_DISTANCE
+    local center=frameCenter
+    local mode=Config.Mode
+    local flies=mode=="Fireflies"
+    local petals=mode=="Petals"
+    local rain=not flies and not snowy()
+    local start=flies and 18 or petals and 24 or mode=="Drizzle" and 25 or 36
+    if not center or limit<start+6 then return end
+    if fieldRange~=limit or fieldMode~=mode then
+        fieldRange,fieldMode=limit,mode
+        field={}
+    end
+    local high,low=quality=="High",quality=="Low"
+    local count=math.floor((high and 92 or low and 32 or 62)*math.min(1.3,density^0.5))
+    local rate=high and 4 or low and 2 or 3
+    fieldCredits=math.min(rate,fieldCredits+dt*60*rate)
+    local budget=math.floor(fieldCredits)
+    fieldCredits=fieldCredits-budget
+    local mid=math.min(limit,math.max(start*2.2,math.sqrt(start*limit)))
+    local range2=limit*limit
+    local cx,cz=center.X,center.Z
+    local px,py,pz=cam.X,cam.Y,cam.Z
+    local falling=mode=="Blizzard" and 24 or Config.SNOW_SPEED
+    local speed=rain and (mode=="Drizzle" and 31 or mode=="Thunder" and 85 or 57) or falling
+    local height=flies and 0 or petals and 29 or rain and 68 or 52
+    local color=flies and gold or petals and blush or rain and COL_RAIN or COL_SNOW_CORE
+    local tail=rain and rainDir*(Config.RAIN_LENGTH*size*1.42)
+    for i=1,count do
+        local f=field[i]
+        if not f then
+            local outer=i%2==0 and limit>mid*1.15
+            local span=outer and limit or (limit>mid*1.15 and mid or limit)
+
+            local k=math.ceil(i/2)
+            local w=span*2
+            f={span=span,x=cx+w*((k*0.754877666+(i%2)*0.31)%1-0.5),
+               z=cz+w*((k*0.569840291+(i%2)*0.19)%1-0.5),
+               phase=(i*0.618034)%1,rate=0.78+0.44*((i*0.35425)%1),
+               nextCheck=0, floorAt=0}
+            field[i]=f
+        end
+        local r=f.span
+        local x,z=f.x,f.z
+        if math.abs(x-cx)>r or math.abs(z-cz)>r then
+            x=cx+(x-cx+r)%(2*r)-r
+            z=cz+(z-cz+r)%(2*r)-r
+            f.x,f.z,f.ground,f.nextCheck,f.floorAt=x,z,nil,0,0
+        end
+        local dx,dz=x-px,z-pz
+        local d2=dx*dx+dz*dz
+        if d2>start*start and d2<range2 and
+           (not viewX or dx*viewX+dz*viewZ+math.abs(viewY)*(height+20)>-6) then
+            if budget>0 and elapsed>=f.floorAt then
+                local hit=getGround(x,z,center.Y)
+                f.ground=hit and hit.Position.Y or f.ground or center.Y-3
+                f.floorAt=elapsed+7+f.phase*4
+                budget=budget-1
+            end
+            if f.ground and (not f.blocked or elapsed>=f.nextCheck) then
+                local t=elapsed*f.rate
+                local y,fade
+                if flies then
+                    y=f.ground+2+f.phase*12+1.1*math.sin(t)
+                    x=x+2*math.cos(t*0.76)
+                    fade=0.55+0.45*math.sin(t*2.1+f.phase*6)^2
+                else
+                    local phase=f.phase+t*speed/height
+                    local cycle=math.floor(phase)
+                    local u=phase-cycle
+                    if f.cycle~=cycle then
+                        f.cycle=cycle
+                        f.sx=randf(-1,1)*math.min(r*0.12,15)
+                        f.sz=randf(-1,1)*math.min(r*0.12,15)
+                        f.nextCheck=0
+                    end
+                    x,z=x+f.sx,z+f.sz
+                    y=f.ground+height*(1-u)
+                    fade=math.min(1,u*9,(1-u)*12)
+                    if rain then
+                        x=x+(u-0.5)*height*rainDir.X
+                        z=z+(u-0.5)*height*rainDir.Z
+                    else
+                        x=x+(mode=="Blizzard" and (u-0.5)*26 or 2*math.sin(t+f.phase*6))
+                    end
+                end
+                dx,dz=x-px,z-pz
+                local dy=y-py
+                local dist2=dx*dx+dy*dy+dz*dz
+                if dist2<range2 and inFront(dx,dy,dz) then
+                    local pos,sc,visible
+                    if fast then
+                        sc,visible=screenXYZ(dx,dy,dz)
+                    else
+                        pos=Vector3.new(x,y,z)
+                        sc,visible=WorldToScreen(pos)
+                    end
+                    if visible then
+                        if elapsed>=f.nextCheck and budget>0 then
+                            f.blocked=isOccluded(pos or Vector3.new(x,y,z),camera)
+                            f.nextCheck=elapsed+(rain and 0.2 or flies and 0.52 or 0.37)+0.1*f.phase
+                            budget=budget-1
+                        end
+                        if f.nextCheck>0 and not f.blocked and elapsed-f.nextCheck<0.12 then
+                            local dist=math.sqrt(dist2)
+                            local edge=r-math.max(math.abs(f.x-cx),math.abs(f.z-cz))
+                            local a=fade*math.min(1,edge/(0.09*r),(limit-dist)/(0.12*limit),(dist-start)/7)
+                            if a>0.04 then
+                                if rain then
+                                    local b,ok
+                                    if fast then b,ok=screenXYZ(dx+tail.X,dy+tail.Y,dz+tail.Z)
+                                    else b,ok=WorldToScreen(pos+tail) end
+                                    if ok then stroke(sc,b,color,1,a*0.74) end
+                                else
+                                    local rad=size*math.clamp(1.7-dist*0.003,0.85,1.55)
+                                    if flies and high and a>0.7 then dot(sc,rad*2.8,honey,a*0.2) end
+                                    dot(sc,rad,color,a*0.95)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function clearDrops()
+    for _, d in ipairs(drops) do
+        if d.Line then pcall(function() d.Line:Remove() end) end
+    end
+    drops = {}
+end
+
+local function clearFlakes()
+    s_flakes = {}
+end
+
+local function clearFireflies()
+    flyAnchor=nil
+    fireflies = {}
+end
+
+ensureDropsCount = function(target)
+    local cur = #drops
+    if cur < target then
+        for i = cur + 1, math.min(target, cur + 12) do
+            drops[i] = createDrop(i)
+        end
+    elseif cur > target then
+        for i = cur, target + 1, -1 do
+            if drops[i] and drops[i].Line then
+                pcall(function() drops[i].Line:Remove() end)
+            end
+            drops[i] = nil
+        end
+    end
+end
+
+local function ensureFlakesCount(target)
+    local cur = #s_flakes
+    if cur < target then
+        for i = cur + 1, math.min(target, cur + 12) do
+            s_flakes[i] = createFlake(i)
+        end
+    elseif cur > target then
+        for i = cur, target + 1, -1 do
+            s_flakes[i] = nil
+        end
+    end
+end
+
+local function ensureFirefliesCount(target)
+    local cur = #fireflies
+    if cur < target then
+        for i = cur + 1, math.min(target, cur + 12) do
+            fireflies[i] = createFirefly(i)
+        end
+    elseif cur > target then
+        for i = cur, target + 1, -1 do
+            fireflies[i] = nil
+        end
+    end
+end
+
+local modes = {"Rain","Drizzle","Thunder","Snow","Blizzard","Petals","Fireflies"}
+local levels = {"Light","Medium","Heavy"}
+local qualities = {"Low","Balanced","High"}
+local function selectMode(idx,name)
+    name = name or modes[idx+1]
+    if not name or name==Config.Mode then return end
+    Config.Mode = name
+    clearDrops()
+    clearFireflies()
+    clearFlakes()
+    activeBolts = {}
+    nextBoltTimer = randf(1.2,2.6)
+    tune()
+end
+local function selectDensity(idx,name)
+    name = name or levels[idx+1]
+    density = name=="Light" and 0.55 or name=="Heavy" and 1.6 or 1
+    tune()
+end
+local function selectQuality(idx,name)
+    quality = name or qualities[idx+1]
+    tune()
+end
+local function setSize(v) size = math.clamp(v,65,180)/100 end
+local function setDistance(v)
+    Config.MAX_RENDER_DISTANCE = math.clamp(v,10,400)
+end
+local function setVisibility(v) visibility = math.clamp(v,20,100)/100 end
+local function setEnabled(v) Config.Enabled = v end
+local function setWind(v) Config.GUST_ENABLED = v end
+local function setLandings(v)
+    landings = v
+    if not v then
+        for _,drop in ipairs(drops) do drop.SplashAge = -1 end
+        for _,f in ipairs(s_flakes) do if f.Landed then f.LandTimer = 0 end end
+    end
+end
+local function setFlash(v) Config.THUNDER_FLASH_ENABLED = v end
+
+local settingsFile = "WeatherSettings_v1.txt"
+local saved = {}
+local fields = {}
+local saveDelay
+local disk = type(readfile)=="function" and type(writefile)=="function"
+local function flushSettings()
+    if not saveDelay then return end
+    saveDelay=nil
+    local rows={"WeatherSettings:1"}
+    for _,key in ipairs(fields) do
+        rows[#rows+1]=key.."="..tostring(saved[key])
+    end
+    local data=table.concat(rows,"\n").."\n"
+    _G.WeatherSettingsV1=data
+    if disk then
+        local ok,result=pcall(writefile,settingsFile,data)
+        if ok and result~=false then
+            _G.WeatherSettingsPending=nil
+            return
+        end
+    end
+    _G.WeatherSettingsPending=true
+end
+saveOnCleanup=flushSettings
+
+local function readSettings()
+    local data=_G.WeatherSettingsV1
+    if disk and not _G.WeatherSettingsPending then
+        local ok,text=pcall(readfile,settingsFile)
+        if ok and type(text)=="string" then data=text end
+    end
+    local values={}
+    if type(data)=="string" and #data<=4096 and data:match("^WeatherSettings:1[\r\n]") then
+        for line in data:gmatch("[^\r\n]+") do
+            local key,value=line:match("^([%w_]+)=([%w]+)$")
+            if key then values[key]=value end
+        end
+    end
+    return values
+end
+local loaded=readSettings()
+
+local function bind(key,default,apply,options,lo,hi)
+    fields[#fields+1]=key
+    local function normalize(v)
+        if options then
+            for i,name in ipairs(options) do
+                if v==name or v==i-1 then return name,i-1 end
+            end
+        elseif lo then
+            local n=tonumber(v)
+            if n and n>=lo and n<=hi and n==math.floor(n) then return n end
+        elseif v==true or v=="true" then return true
+        elseif v==false or v=="false" then return false end
+    end
+    local function update(v,label,initial)
+        local value,idx=normalize(v)
+        if options and type(label)=="string" then
+            local named,index=normalize(label)
+            if named then value,idx=named,index end
+        end
+        if value==nil or value==saved[key] then return end
+        saved[key]=value
+        if options then apply(idx,value) else apply(value) end
+        if not initial then
+            saveDelay=0.4
+            if not lo then flushSettings() end
+        end
+    end
+    local value=normalize(loaded[key])
+    if value==nil then value=default end
+    update(value,nil,true)
+    return function(v,label) update(v,label,false) end
+end
+setEnabled=bind("enabled",true,setEnabled)
+selectMode=bind("weather","Rain",selectMode,modes)
+selectDensity=bind("amount","Medium",selectDensity,levels)
+setSize=bind("size",110,setSize,nil,65,180)
+setVisibility=bind("visibility",85,setVisibility,nil,20,100)
+setDistance=bind("distance",240,setDistance,nil,10,400)
+selectQuality=bind("quality","Balanced",selectQuality,qualities)
+setWind=bind("wind",true,setWind)
+setLandings=bind("landings",true,setLandings)
+setFlash=bind("flash",false,setFlash)
+local function comboIndex(list,name)
+    for i,v in ipairs(list) do if v==name then return i-1 end end
+    return 0
+end
+
+pcall(function() UI.RemoveTab("Weather") end)
+local function drawMenu(tab)
+    local scene = tab:Section("Weather","Left")
+    scene:Toggle("wt_en","Enabled",saved.enabled,setEnabled)
+    scene:Combo("wt_scene","Weather type",modes,comboIndex(modes,saved.weather),selectMode)
+    scene:Combo("wt_density","Amount",levels,comboIndex(levels,saved.amount),selectDensity)
+    scene:SliderInt("wt_size_pct","Particle size (%)",65,180,saved.size,setSize)
+    scene:SliderInt("wt_visibility_pct","Visibility (%)",20,100,saved.visibility,setVisibility)
+    scene:SliderInt("wt_distance","Render distance (studs)",10,400,saved.distance,setDistance)
+    scene:Combo("wt_quality","Quality",qualities,comboIndex(qualities,saved.quality),selectQuality)
+    local effects = tab:Section("Effects","Right")
+    effects:Toggle("wt_wind","Wind gusts",saved.wind,setWind)
+    effects:Toggle("wt_land","Landing effects",saved.landings,setLandings)
+    effects:Toggle("wt_tfe","Thunder screen flash",saved.flash,setFlash)
+end
+pcall(function() UI.AddTab("Weather",drawMenu) end)
+
+nextBoltTimer = randf(Config.THUNDER_BOLT_MIN_INTERVAL, Config.THUNDER_BOLT_MAX_INTERVAL)
+gustNextTimer = randf(Config.GUST_MIN_INTERVAL, Config.GUST_MAX_INTERVAL)
+
+cleanupConnection = RunService.RenderStepped:Connect(function(dt)
+    if saveDelay then
+        saveDelay=saveDelay-(dt or 0.016)
+        if saveDelay<=0 then flushSettings() end
+    end
+    local camera = Workspace.CurrentCamera
+    if not Config.Enabled or not camera then
+        if hidden then return end
+        hidden = true
+    else
+        hidden = false
+        if dt and dt<=0 then return end
+    end
+
+    local prevLines   = activeLines
+    local prevCircles = activeCircles
+    local prevTris    = activeTris
+    activeLines   = 0
+    activeCircles = 0
+    activeTris    = 0
+
+    if hidden then
+        for _, d in ipairs(drops) do
+            if d.Showing then d.Line.Visible = false end
+            d.Showing = false
+        end
+        if flashSquare then flashSquare.Visible = false end
+        flashAge = -1
+        hideUnused(prevLines, prevCircles, prevTris)
+        return
+    end
+
+    local cf=camera.CFrame
+    local camPos=cf.Position
+    local clampedDt = math.min(dt or 0.016, 0.1)
+    elapsed = elapsed + clampedDt
+    frameCamera = camPos
+    local look=cf.LookVector
+    forwardX, forwardZ = nil,nil
+    updateBounds(camera)
+    viewX=nil
+    if look then
+        viewX,viewY,viewZ=look.X,look.Y,look.Z
+        local len = math.sqrt(look.X^2+look.Z^2)
+        if len>0.2 then forwardX,forwardZ = look.X/len,look.Z/len end
+    end
+
+    prepareProjection(camera)
+    local character = player.Character
+    if character ~= lastCharacter then
+        lastCharacter = character
+        if character then
+            occlusionParams.FilterDescendantsInstances = {character}
+            groundParams.FilterDescendantsInstances    = {character}
+        else
+            occlusionParams.FilterDescendantsInstances = {}
+            groundParams.FilterDescendantsInstances    = {}
+        end
+    end
+    recycleBudget=math.max(2,math.ceil((quality=='Low' and 10 or 18)*math.min(1,clampedDt*60)))
+    frameCenter = getPlayerPos(character) or camPos
+    if (frameCenter-camPos).Magnitude>55 then frameCenter=camPos end
+
+    if Config.Mode~="Fireflies" then updateGust(clampedDt) end
+
+    if Config.Mode ~= "Thunder" and (#activeBolts>0 or flashAge>=0) then
+        if #activeBolts > 0 then activeBolts = {} end
+        if flashSquare then flashSquare.Visible = false end
+        flashAge = -1
+    end
+
+    if snowy() then
+        if #drops > 0 then clearDrops() end
+        if #fireflies > 0 then clearFireflies() end
+        ensureFlakesCount(Config.SNOW_COUNT)
+        tickSnow(clampedDt, camPos, camera)
+    elseif Config.Mode == "Fireflies" then
+        if #drops > 0 then clearDrops() end
+        if #s_flakes > 0 then clearFlakes() end
+        ensureFirefliesCount(Config.FIREFLY_COUNT)
+        tickFireflies(clampedDt, camPos, camera)
+    else
+        if #s_flakes > 0 then clearFlakes() end
+        if #fireflies > 0 then clearFireflies() end
+        local rainCount = Config.RAIN_COUNT
+        if Config.Mode == "Thunder" then
+            rainCount = math.floor(rainCount * Config.THUNDER_COUNT_MULT)
+        end
+
+        if Config.GUST_AFFECTS_COUNT and gustIntensity > 0 then
+            local effCountMul = 1.0 + (gustCountMul - 1.0) * gustIntensity
+            rainCount = math.floor(rainCount * effCountMul)
+        end
+        if Config.Mode == "Thunder" then
+            tickThunder(clampedDt, camPos, camera, rainCount)
+        else
+            tickRain(clampedDt, camPos, camera, rainCount)
+        end
+    end
+
+    distantWeather(camera,camPos,clampedDt)
+    hideUnused(prevLines, prevCircles, prevTris)
+end)
