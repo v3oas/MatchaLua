@@ -317,19 +317,64 @@ local function dot(pos,r,color,alpha)
     paint(c,st,color,alpha)
 end
 
-local rose = Color3.fromRGB(255,161,192)
-local blush = Color3.fromRGB(255,222,229)
-local function petal(sc,r,spin,alpha)
-    local dx,dy = math.cos(spin)*r, math.sin(spin)*r
-    local fold = 0.18 + 0.52 * math.abs(math.cos(spin*1.7))
-    local tip = Vector2.new(sc.X+dx,sc.Y+dy)
-    local base = Vector2.new(sc.X-dx,sc.Y-dy)
-    for side=-1,1,2 do
-        local t = getTri()
-        t.PointA, t.PointB = base,tip
-        t.PointC = Vector2.new(sc.X+dx*0.2-dy*fold*side,sc.Y+dy*0.2+dx*fold*side)
-        paint(t,triStyle[activeTris],side==1 and rose or blush,alpha)
+local rose = Color3.fromRGB(255,141,184)
+local blush = Color3.fromRGB(255,214,228)
+local pollen = Color3.fromRGB(255,218,130)
+local function blossom(sc,r,spin,alpha)
+    -- Small blossoms use five colored dots to preserve their silhouette.
+    if r<5 or quality=="Low" then
+        for i=0,4 do
+            local a=spin+i*math.pi*0.4
+            dot(Vector2.new(sc.X+math.cos(a)*r*0.58,sc.Y+math.sin(a)*r*0.58),r*0.36, i%2==0 and rose or blush,alpha)
+        end
+        dot(sc,r*0.2,pollen,alpha)
+        return
     end
+    -- Five petals with a warm center.
+    for i=0,4 do
+        local a=spin+i*math.pi*0.4
+        local x,y=math.cos(a)*r,math.sin(a)*r
+        local cx,cy=sc.X,sc.Y
+        local root=Vector2.new(cx+x*0.12,cy+y*0.12)
+        local left=Vector2.new(cx+x*0.65-y*0.32,cy+y*0.65+x*0.32)
+        local right=Vector2.new(cx+x*0.65+y*0.32,cy+y*0.65-x*0.32)
+        local tip=Vector2.new(cx+x*0.94,cy+y*0.94)
+        local capL=Vector2.new(cx+x*0.94-y*0.15,cy+y*0.94+x*0.15)
+        local capR=Vector2.new(cx+x*0.94+y*0.15,cy+y*0.94-x*0.15)
+        local notch=Vector2.new(cx+x*0.91,cy+y*0.91)
+        local t=getTri()
+        t.PointA,t.PointB,t.PointC=root,left,capL
+        paint(t,triStyle[activeTris],rose,alpha)
+        t=getTri()
+        t.PointA,t.PointB,t.PointC=root,capL,notch
+        paint(t,triStyle[activeTris],rose,alpha)
+        t=getTri()
+        t.PointA,t.PointB,t.PointC=root,notch,capR
+        paint(t,triStyle[activeTris],blush,alpha)
+        t=getTri()
+        t.PointA,t.PointB,t.PointC=root,capR,right
+        paint(t,triStyle[activeTris],blush,alpha)
+    end
+    dot(sc,math.max(1,r*0.18),pollen,alpha)
+end
+
+-- Preserve a saved selection from earlier versions.
+local function settleMark(sc,r,age,flower)
+    local a=math.max(0,math.min(1,age))
+    if flower then
+        blossom(sc,math.max(2,r*1.7),a*0.15,0.95*(1-a))
+        return
+    end
+    local w=math.max(2.4,r*(1.2+a*0.6))
+    local h=math.max(0.85,w*0.26)
+    local tint=COL_SNOW_LAND
+    for i=0,5 do
+        local t=i*math.pi/3
+        local u=(i+1)*math.pi/3
+        stroke(Vector2.new(sc.X+math.cos(t)*w,sc.Y+math.sin(t)*h),
+            Vector2.new(sc.X+math.cos(u)*w,sc.Y+math.sin(u)*h),tint,1,0.72*(1-a))
+    end
+    dot(sc,math.max(1,r*0.45),COL_SNOW_CORE,0.85*(1-a))
 end
 
 local function drawSnowflakeShape(cx, cy, r, angle, alpha)
@@ -359,12 +404,12 @@ local function drawSnowflakeShape(cx, cy, r, angle, alpha)
 end
 
 local function snowy()
-    return Config.Mode == "Snow" or Config.Mode == "Blizzard" or Config.Mode == "Petals"
+    return Config.Mode == "Snow" or Config.Mode == "Blizzard" or Config.Mode == "Blossoms"
 end
 
 local function tune()
     local mode = Config.Mode
-    local fine, storm, petals = mode=="Drizzle", mode=="Blizzard", mode=="Petals"
+    local fine, storm, petals = mode=="Drizzle", mode=="Blizzard", mode=="Blossoms"
     local factor = density * (quality=="Low" and 0.65 or 0.94)
     Config.RAIN_COUNT = math.floor(factor * (fine and 44 or 60))
     Config.RAIN_RADIUS = fine and 34 or 48
@@ -553,7 +598,7 @@ end
 
 local function tickSnow(dt, camPos, camera)
     local maxRenderSqr = Config.MAX_RENDER_DISTANCE * Config.MAX_RENDER_DISTANCE
-    local fadeLimit = (Config.SNOW_RADIUS * 1.45)^2
+    local fadeLimit = math.max(Config.SNOW_RADIUS * 1.45, Config.MAX_RENDER_DISTANCE*0.72)^2
 
     local gi = gustIntensity
     local snowSpeedMul = 1.0 + (gustSpeedMul - 1.0) * gi
@@ -575,7 +620,7 @@ local function tickSnow(dt, camPos, camera)
 
             if not f.Landed then
                 local fallSpeed = Config.SNOW_SPEED * f.SpeedMul * snowSpeedMul
-                local wind = Config.Mode=="Blizzard" and 14 or Config.Mode=="Petals" and 2 or 0
+                local wind = Config.Mode=="Blizzard" and 14 or Config.Mode=="Blossoms" and 2 or 0
                 local movement = Vector3.new(
                     (wind + f.DriftX + gustDriftX) * dt,
                     -fallSpeed * dt,
@@ -610,27 +655,22 @@ local function tickSnow(dt, camPos, camera)
                 if onScreen then
                     if canSee(f, f.Position, camera) then
                         local dist = math.sqrt(distSqr)
-                        local screen_r = size * math.clamp(f.Size * 185 / (dist + 4), 1.65, 6)
+                        local screen_r = size * math.clamp(f.Size * 185 / (dist + 4), 1.9, 6)
                         local alpha = math.min(1,(1 - distSqr / fadeLimit) * 1.45)
                         if alpha > 1.0 then alpha = 1.0 end
 
-                        local petals = Config.Mode == "Petals"
+                        local petals = Config.Mode == "Blossoms"
                         if f.Landed then
                             local life = f.LandTimer / math.max(f.LandDuration,0.001)
                             local settle = 1 - life
                             alpha = alpha * life * life
                             screen_r = screen_r * (0.6 + 0.4 * life)
-                            if petals and alpha > 0.025 then
-                                petal(sc,screen_r*2,f.Spin+settle*0.4,alpha)
-                            elseif alpha > 0.025 then
-                                dot(sc,screen_r,COL_SNOW_CORE,alpha*0.8)
-                                if quality~="Low" and dist<36 then
-                                    dot(sc,screen_r*(1.5+settle*2),COL_SNOW_LAND,alpha*0.19)
-                                end
+                            if alpha>0.025 then
+                                settleMark(sc,screen_r,settle,petals)
                             end
                         elseif alpha >= 0.02 then
                             if petals then
-                                petal(sc,math.clamp(screen_r*2.5,1.5,10),f.Spin,alpha)
+                                blossom(sc,math.clamp(screen_r*2.5,1.5,10),f.Spin,alpha)
                             elseif screen_r > 4.2 and quality~="Low" then
                                 drawSnowflakeShape(sc.X,sc.Y,math.min(8,screen_r),f.Spin,alpha)
                             else
@@ -728,7 +768,8 @@ local function updateSplash(drop, dt, camera)
     local diff = center - frameCamera
     if not inFront(diff.X,diff.Y,diff.Z) then return end
     local dist = diff.Magnitude
-    if dist > 65 or dist > Config.MAX_RENDER_DISTANCE then return end
+    local reach=Config.MAX_RENDER_DISTANCE
+    if dist>=reach then return end
     local centerScreen, centerVisible = project(center)
     if not centerVisible then return end
     if elapsed >= drop.SplashCheck then
@@ -737,12 +778,12 @@ local function updateSplash(drop, dt, camera)
     end
     if drop.SplashHidden then return end
     splashBudget = splashBudget - 1
-    local fade = (1-alpha)^1.6 * math.min(1,(65-dist)/28)
+    local fade = (1-alpha)^1.35 * math.min(1,(reach-dist)/math.max(12,reach*0.22))
     if fade<0.04 then return end
-    local radius=Config.SPLASH_SIZE*size*(1-(1-alpha)^2)
+    local radius=Config.SPLASH_SIZE*size*(1-(1-alpha)^2)*2.1
     local pixels=radius*(fast and focus or 600)/math.max(0.1,dist)
-    if quality=="Low" or dist>39 or pixels<2.4 then
-        dot(centerScreen,size*(1.45-alpha*0.5),COL_SPLASH,fade*0.68)
+    if quality=="Low" then
+        dot(centerScreen,size*(1.65-alpha*0.5),COL_SPLASH,fade*0.85)
         return
     end
     if not drop.Right then
@@ -751,14 +792,15 @@ local function updateSplash(drop, dt, camera)
         drop.Forward = normal:Cross(drop.Right).Unit
         drop.Phase = randf(0,6.283)
     end
-    local right, forward = drop.Right * radius, drop.Forward * radius
-    if dist < 23 and alpha < 0.58 and Config.Mode~="Drizzle" then
+    local visibleRadius=math.max(radius,dist*4.2/(fast and focus or 600))
+    local right, forward = drop.Right * visibleRadius, drop.Forward * visibleRadius
+    if dist < 100 and alpha < 0.58 and Config.Mode~="Drizzle" then
         local u = alpha / 0.58
         local lateral = right*math.cos(drop.Phase) + forward*math.sin(drop.Phase)
         for side=-1,1,2 do
             local pos = center + lateral*side + drop.SplashNormal*((1+side*0.24)*u*(1-u))
             local p,ok = project(pos)
-            if ok then dot(p,0.95,COL_SNOW_CORE,(1-u)*0.65) end
+            if ok then dot(p,1.3,COL_SNOW_CORE,(1-u)*0.8) end
         end
     end
     local segments=math.min(Config.SPLASH_SEGMENTS,pixels<7 and 6 or pixels<15 and 10 or 16)
@@ -799,7 +841,7 @@ local function updateSplash(drop, dt, camera)
 
     for i=1,segments do
         local a,b = points[i],points[i%segments+1]
-        if a and b then stroke(a,b,COL_SPLASH,1,fade*0.72) end
+        if a and b then stroke(a,b,COL_SPLASH,1,fade*0.95) end
     end
 end
 
@@ -846,6 +888,17 @@ local function tickRain(dt, camPos, camera, target)
                         if drop.Impact and bottom.Y < drop.Impact.Position.Y then bottom = drop.Impact.Position end
                         local b, inView = project(bottom)
                         if inView then
+                            local sx,sy=b.X-a.X,b.Y-a.Y
+                            local length=math.sqrt(sx*sx+sy*sy)
+                            local minimum=(Config.Mode=="Drizzle" and 3.2 or 6.5)*size
+                            if length<minimum then
+                                if length>0.15 then
+                                    local k=minimum/length
+                                    b=Vector2.new(a.X+sx*k,a.Y+sy*k)
+                                else
+                                    b=Vector2.new(a.X+minimum*0.16,a.Y+minimum)
+                                end
+                            end
                             if not drop.CheckAt or elapsed >= drop.CheckAt then
                                 drop.CheckAt = elapsed + OCCLUSION_INTERVAL
                                 drop.CachedOccluded = isOccluded((top + bottom) * 0.5, camera)
@@ -1109,7 +1162,7 @@ local function distantWeather(camera,cam,dt)
     local center=frameCenter
     local mode=Config.Mode
     local flies=mode=="Fireflies"
-    local petals=mode=="Petals"
+    local petals=mode=="Blossoms"
     local rain=not flies and not snowy()
     local start=flies and 18 or petals and 24 or mode=="Drizzle" and 25 or 36
     if not center or limit<start+6 then return end
@@ -1183,6 +1236,22 @@ local function distantWeather(camera,cam,dt)
                     x,z=x+f.sx,z+f.sz
                     y=f.ground+height*(1-u)
                     fade=math.min(1,u*9,(1-u)*12)
+                    if rain and landings and u>0.93 then
+                        local impact=Vector3.new(x+0.5*height*rainDir.X,f.ground+0.04,z+0.5*height*rainDir.Z)
+                        local p,ok=project(impact)
+                        local d=(impact-frameCamera).Magnitude
+                        if ok and d<limit and f.nextCheck>0 and not f.blocked and elapsed-f.nextCheck<0.12 then
+                            local age=(u-0.93)/0.07
+                            local r=math.max(4.5,(fast and focus or 600)*0.9/math.max(1,d))*math.sqrt(age)
+                            local col=COL_SPLASH
+                            for k=0,5 do
+                                local a=k*math.pi/3
+                                local b=(k+1)*math.pi/3
+                                stroke(Vector2.new(p.X+math.cos(a)*r,p.Y+math.sin(a)*r*0.28),
+                                    Vector2.new(p.X+math.cos(b)*r,p.Y+math.sin(b)*r*0.28),col,1,0.9*(1-age)*math.min(1,(limit-d)/(limit*0.15)))
+                            end
+                        end
+                    end
                     if rain then
                         x=x+(u-0.5)*height*rainDir.X
                         z=z+(u-0.5)*height*rainDir.Z
@@ -1190,6 +1259,7 @@ local function distantWeather(camera,cam,dt)
                         x=x+(mode=="Blizzard" and (u-0.5)*26 or 2*math.sin(t+f.phase*6))
                     end
                 end
+                
                 dx,dz=x-px,z-pz
                 local dy=y-py
                 local dist2=dx*dx+dy*dy+dz*dz
@@ -1216,11 +1286,20 @@ local function distantWeather(camera,cam,dt)
                                     local b,ok
                                     if fast then b,ok=screenXYZ(dx+tail.X,dy+tail.Y,dz+tail.Z)
                                     else b,ok=WorldToScreen(pos+tail) end
-                                    if ok then stroke(sc,b,color,1,a*0.74) end
+                                    if ok then
+                                        local ux,uy=b.X-sc.X,b.Y-sc.Y
+                                        local len=math.sqrt(ux*ux+uy*uy)
+                                        local minLen=(mode=="Drizzle" and 3.2 or 6)*size
+                                        if len>0.15 and len<minLen then
+                                            b=Vector2.new(sc.X+ux*minLen/len,sc.Y+uy*minLen/len)
+                                        end
+                                        stroke(sc,b,color,1,a*0.9)
+                                    end
                                 else
-                                    local rad=size*math.clamp(1.7-dist*0.003,0.85,1.55)
+                                    local rad=size*math.clamp(1.9-dist*0.0025,1.15,1.75)
                                     if flies and high and a>0.7 then dot(sc,rad*2.8,honey,a*0.2) end
-                                    dot(sc,rad,color,a*0.95)
+                                    if petals then blossom(sc,rad*2.3,t,a)
+                                    else dot(sc,rad,color,a*0.95) end
                                 end
                             end
                         end
@@ -1289,7 +1368,7 @@ local function ensureFirefliesCount(target)
     end
 end
 
-local modes = {"Rain","Drizzle","Thunder","Snow","Blizzard","Petals","Fireflies"}
+local modes = {"Rain","Drizzle","Thunder","Snow","Blizzard","Blossoms","Fireflies"}
 local levels = {"Light","Medium","Heavy"}
 local qualities = {"Low","Balanced","High"}
 local function selectMode(idx,name)
@@ -1369,6 +1448,7 @@ local function readSettings()
     return values
 end
 local loaded=readSettings()
+if loaded.weather=="Petals" then loaded.weather="Blossoms" end
 
 local function bind(key,default,apply,options,lo,hi)
     fields[#fields+1]=key
