@@ -1639,7 +1639,7 @@ local function drawMenu(tab)
     scene:SliderInt("wt_visibility_pct","Visibility (%)",20,100,saved.visibility,setVisibility)
     scene:SliderInt("wt_distance","Render distance (studs)",10,1000,saved.distance,setDistance)
     scene:Combo("wt_quality","Quality",qualities,comboIndex(qualities,saved.quality),selectQuality)
-    local types=tab:Section("Weather Types V2","Left")
+    local types=tab:Section("Weather types  v2","Left")
     for index,mode in ipairs(modes) do
         local cb=colorCallbacks[mode]
         local c=fromHex(saved["color"..mode]) or colorBase[mode]
