@@ -69,7 +69,7 @@ local Config = {
 }
 
 
-local OCCLUSION_INTERVAL = 0.04
+local OCCLUSION_INTERVAL = 0.085
 local SNOW_OCCLUSION_INTERVAL = 0.19
 local frameCenter, frameCamera
 local elapsed, hidden = 0, false
@@ -172,7 +172,8 @@ end
 
 local saveOnCleanup
 _G.WeatherCleanup = function()
-    if saveOnCleanup then saveOnCleanup() end
+    Config.stopped=true
+    if saveOnCleanup then pcall(saveOnCleanup) end
     pcall(function()
         if cleanupConnection then cleanupConnection:Disconnect() end
     end)
@@ -242,16 +243,15 @@ end
 
 local function raycastVisible(origin, direction, params)
     local hit = Workspace:Raycast(origin, direction, params)
-    if not hit or isHitVisible(hit) or (params==occlusionParams and hit.Instance.CanCollide) then return hit end
+    if not hit or isHitVisible(hit) then return hit end
     local finish = origin + direction
     local step = direction.Unit * 0.05
     for i = 2, 16 do
         if (finish - hit.Position).Magnitude <= 0.06 then return nil end
         local start = hit.Position + step
         hit = Workspace:Raycast(start, finish - start, params)
-        if not hit or isHitVisible(hit) or (params==occlusionParams and hit.Instance.CanCollide) then return hit end
+        if not hit or isHitVisible(hit) then return hit end
     end
-    if params==occlusionParams then return hit end
 end
 
 local function advance(p, movement, dt, horizon)
@@ -292,29 +292,7 @@ local function isOccluded(target, camera)
     local hit = raycastVisible(origin, direction, occlusionParams)
     if not hit then return false end
 
-    return (hit.Position - origin).Magnitude < mag - 0.015
-end
-
--- Recheck moving sightlines even while the timer is still valid.
-function Config.rainBlocked(item,top,bottom,camera)
-    if item.sightUntil and elapsed<item.sightUntil and
-       (frameCamera-item.eye).Magnitude<0.35 and (top-item.sample).Magnitude<2 then
-        return item.hiddenByWall
-    end
-    item.eye,item.sample=frameCamera,top
-    item.hiddenByWall=isOccluded(top,camera) or isOccluded(bottom,camera)
-    item.sightUntil=elapsed+(item.hiddenByWall and 0.075 or OCCLUSION_INTERVAL)
-    return item.hiddenByWall
-end
-
-function Config.impactBlocked(item,pos,camera)
-    if not item.impactUntil or elapsed>=item.impactUntil or
-       (frameCamera-item.impactEye).Magnitude>0.25 or (pos-item.impactPoint).Magnitude>0.1 then
-        item.impactEye,item.impactPoint=frameCamera,pos
-        item.impactHidden=isOccluded(pos,camera)
-        item.impactUntil=elapsed+0.055
-    end
-    return item.impactHidden
+    return (hit.Position - origin).Magnitude < mag - 0.1
 end
 
 local COL_SNOW_ARM  = Color3.fromRGB(200, 220, 255)
@@ -764,7 +742,7 @@ local function createDrop(i)
 end
 
 local function respawn(drop,seed)
-    drop.ProbeLeft, drop.Impact, drop.sightUntil = nil, nil, nil
+    drop.ProbeLeft, drop.Impact, drop.CheckAt = nil, nil, nil
     drop.Position = spawnPosition(drop,seed)
 
     drop.SpeedMul = randf(Config.RAIN_SPEED_MIN, Config.RAIN_SPEED_MAX) / Config.RAIN_BASE_SPEED
@@ -777,7 +755,7 @@ local function startSplash(drop, hit)
     drop.SplashPosition = hit.Position + hit.Normal * 0.02
     drop.SplashNormal   = hit.Normal
     drop.SplashAge      = 0
-    drop.impactUntil = nil
+    drop.SplashCheck = 0
     drop.Right = nil
 end
 
@@ -804,7 +782,11 @@ local function updateSplash(drop, dt, camera)
     if radial>=reach then return end
     local centerScreen, centerVisible = project(center)
     if not centerVisible then return end
-    if Config.impactBlocked(drop,center,camera) then return end
+    if elapsed >= drop.SplashCheck then
+        drop.SplashHidden = isOccluded(center, camera)
+        drop.SplashCheck = elapsed + 0.09
+    end
+    if drop.SplashHidden then return end
     splashBudget = splashBudget - 1
     local fade = (1-alpha)^1.35 * math.min(1,(reach-radial)/math.max(12,reach*0.22))
     if fade<0.04 then return end
@@ -908,7 +890,8 @@ local function tickRain(dt, camPos, camera, target)
             else
                 local top = drop.Position
                 local dx, dy, dz = top.X - camPos.X, top.Y - camPos.Y, top.Z - camPos.Z
-                if inFront(dx,dy,dz) and Config.range2(top.X,top.Z) <= maxRenderSqr then
+                if inFront(dx,dy,dz) and Config.range2(top.X,top.Z) <= maxRenderSqr and
+                   not (drop.CachedOccluded and drop.CheckAt and elapsed<drop.CheckAt) then
                     local a, visible = project(top)
                     if visible then
                         local bottom = top + rainOffset
@@ -918,7 +901,7 @@ local function tickRain(dt, camPos, camera, target)
                             local sx,sy=b.X-a.X,b.Y-a.Y
                             local length=math.sqrt(sx*sx+sy*sy)
                             local minimum=(Config.Mode=="Drizzle" and 3.2 or 6.5)*size
-                            if length<minimum and not drop.Impact then
+                            if length<minimum then
                                 if length>0.15 then
                                     local k=minimum/length
                                     b=Vector2.new(a.X+sx*k,a.Y+sy*k)
@@ -926,7 +909,11 @@ local function tickRain(dt, camPos, camera, target)
                                     b=Vector2.new(a.X+minimum*0.16,a.Y+minimum)
                                 end
                             end
-                            if not Config.rainBlocked(drop,top,bottom,camera) then
+                            if not drop.CheckAt or elapsed >= drop.CheckAt then
+                                drop.CheckAt = elapsed + OCCLUSION_INTERVAL
+                                drop.CachedOccluded = isOccluded((top + bottom) * 0.5, camera)
+                            end
+                            if not drop.CachedOccluded then
                                 if drop.LastSize~=size or drop.LastVisibility~=visibility then
                                     drop.Line.Thickness = math.max(1,math.floor(size * (Config.Mode=="Drizzle" and 1.1 or 1.6)+0.5))
                                     drop.Line.Transparency = opacity(drop.Strength)
@@ -1244,7 +1231,7 @@ local function distantWeather(camera,cam,dt)
                 f.floorAt=elapsed+7+f.phase*4
                 budget=budget-1
             end
-            if f.ground and (rain or not f.blocked or elapsed>=f.nextCheck) then
+            if f.ground and (not f.blocked or elapsed>=f.nextCheck) then
                 local t=elapsed*f.rate
                 local y,fade
                 if flies then
@@ -1269,7 +1256,7 @@ local function distantWeather(camera,cam,dt)
                         local p,ok=project(impact)
                         local d=(impact-frameCamera).Magnitude
                         local radius=math.sqrt(Config.range2(impact.X,impact.Z))
-                        if ok and radius<limit and not Config.impactBlocked(f,impact,camera) then
+                        if ok and radius<limit and f.nextCheck>0 and not f.blocked and elapsed-f.nextCheck<0.12 then
                             local age=(u-0.93)/0.07
                             local r=math.max(4.5,(fast and focus or 600)*0.9/math.max(1,d))*math.sqrt(age)
                             local col=COL_SPLASH
@@ -1302,15 +1289,12 @@ local function distantWeather(camera,cam,dt)
                         sc,visible=WorldToScreen(pos)
                     end
                     if visible then
-                        if rain then
-                            pos=pos or Vector3.new(x,y,z)
-                            f.blocked=Config.rainBlocked(f,pos,pos+tail,camera)
-                        elseif elapsed>=f.nextCheck and budget>0 then
+                        if elapsed>=f.nextCheck and budget>0 then
                             f.blocked=isOccluded(pos or Vector3.new(x,y,z),camera)
-                            f.nextCheck=elapsed+(flies and 0.52 or 0.37)+0.1*f.phase
+                            f.nextCheck=elapsed+(rain and 0.2 or flies and 0.52 or 0.37)+0.1*f.phase
                             budget=budget-1
                         end
-                        if not f.blocked and (rain or (f.nextCheck>0 and elapsed-f.nextCheck<0.12)) then
+                        if f.nextCheck>0 and not f.blocked and elapsed-f.nextCheck<0.12 then
                             local dist=math.sqrt(dist2)
                             local radius=math.sqrt(radius2)
                             local edge=r-math.max(math.abs(f.x-cx),math.abs(f.z-cz))
@@ -1618,7 +1602,7 @@ for _,mode in ipairs(modes) do
             saveColorSetting(colorKey,defaultHex)
             resettingColor[mode]=true
             local widget=colorWidgets[mode]
-            local id=(mode=="Thunder" and "wt_storm_rain_v2_" or "wt_type_color_"..mode.."_")..(colorVersions[mode] or 0)
+            local id="wt_type_color_"..mode.."_"..(colorVersions[mode] or 0)
             if widget then pcall(function() widget:SetValue(colorBase[mode]) end) end
             pcall(function() UI.SetValue(id,colorBase[mode]) end)
             resettingColor[mode]=nil
@@ -1662,20 +1646,20 @@ local function drawMenu(tab)
         local c=fromHex(saved["color"..mode]) or colorBase[mode]
         local version=colorVersions[mode] or 0
         local thunder=mode=="Thunder" and Config.Mode=="Thunder"
-        types:Toggle("wt_type_"..mode,thunder and "Thunder  -  Rain / Lightning" or mode,Config.Mode==mode,function(v)
+        types:Toggle("wt_type_"..mode,thunder and "Thunder (Rain / Lightning)" or mode,Config.Mode==mode,function(v)
             chooseWeather(index,mode,v)
         end)
-        local pickerId=(thunder and "wt_storm_rain_v2_" or "wt_type_color_"..mode.."_")..version
+        local pickerId="wt_type_color_"..mode.."_"..version
         if thunder then
             local bolt=fromHex(saved.lightningHex) or corona
             colorWidgets[mode]=nil
-            types:ColorPicker2(pickerId,{c.R,c.G,c.B,1},"wt_storm_bolt_v2",{bolt.R,bolt.G,bolt.B,1},
+            types:ColorPicker2(pickerId,{c.R,c.G,c.B,1},"wt_bolt_rgb",{bolt.R,bolt.G,bolt.B,1},
                 function(rainColor,_,boltColor)
                     if resettingColor[mode] then return end
                     if rainColor then cb.pick(rainColor) end
                     if boltColor then saveColorSetting("lightningHex",toHex(boltColor)) end
                 end)
-            types:SliderInt("wt_storm_duration_v2","Lightning fade time (Default is 405 ms)",1,2000,
+            types:SliderInt("wt_lightning_fade_ms","Lightning fade time (Default is 405 ms)",1,2000,
                 saved.lightningFadeMs,Config.setLightningFadeMs)
         else
             colorWidgets[mode]=types:ColorPicker(pickerId,c.R,c.G,c.B,1,cb.pick)
@@ -1693,7 +1677,14 @@ pcall(function() UI.AddTab("Weather",drawMenu) end)
 nextBoltTimer = randf(Config.THUNDER_BOLT_MIN_INTERVAL, Config.THUNDER_BOLT_MAX_INTERVAL)
 gustNextTimer = randf(Config.GUST_MIN_INTERVAL, Config.GUST_MAX_INTERVAL)
 
+Config.pendingTime=0
 cleanupConnection = RunService.RenderStepped:Connect(function(dt)
+    if Config.stopped then return end
+    -- Bound weather work independently of the game frame rate.
+    Config.pendingTime=Config.pendingTime+(dt or 0.016)
+    if Config.Enabled and Config.pendingTime<1/120-0.000001 then return end
+    dt=Config.pendingTime
+    Config.pendingTime=0
     if rebuildMenu then
         rebuildMenu=false
         pcall(function()
