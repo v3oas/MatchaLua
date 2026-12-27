@@ -1496,7 +1496,7 @@ setWind=bind("wind",true,setWind)
 setLandings=bind("landings",true,setLandings)
 setFlash=bind("flash",false,setFlash)
 Config.setLightningFade=bind("lightningFade",false,function(v) Config.LIGHTNING_FADE_CUSTOM=v end)
-Config.setLightningFadeMs=bind("lightningFadeMs",405,function(v) Config.LIGHTNING_FADE_MS=v end,nil,100,2000)
+Config.setLightningFadeMs=bind("lightningFadeMs",405,function(v) Config.LIGHTNING_FADE_MS=v end,nil,1,2000)
 -- Each mode keeps its own color. Original palettes remain available for reset.
 local colorModes = {
     Rain={COL_RAIN,COL_SPLASH},
@@ -1526,16 +1526,13 @@ local function shade(base,original,chosen)
     end
     return Color3.new(channel(chosen.R),channel(chosen.G),channel(chosen.B))
 end
-local lightningOptions={"Original","Ice","Violet","Gold","Custom"}
-local lightningColors={Ice=Color3.fromRGB(100,200,255),Violet=Color3.fromRGB(180,115,255),
-    Gold=Color3.fromRGB(255,195,85)}
+-- Preserve colors saved by the older preset menu.
+local legacyBolt={Ice="64C8FF",Violet="B473FF",Gold="FFC355"}
 fields[#fields+1]="lightning"
 fields[#fields+1]="lightningHex"
-saved.lightning="Original"
-for _,name in ipairs(lightningOptions) do
-    if loaded.lightning==name then saved.lightning=name end
-end
-saved.lightningHex=fromHex(loaded.lightningHex) and loaded.lightningHex or toHex(corona)
+saved.lightning=(loaded.lightning=="Custom" or legacyBolt[loaded.lightning]) and "Custom" or "Original"
+saved.lightningHex=legacyBolt[loaded.lightning] or
+    (fromHex(loaded.lightningHex) and loaded.lightningHex) or toHex(corona)
 local rebuildMenu=false
 local function refreshPalette()
     paletteMap={}
@@ -1549,7 +1546,7 @@ local function refreshPalette()
         end
     end
     if mode=="Thunder" and saved.lightning~="Original" then
-        local light=lightningColors[saved.lightning] or fromHex(saved.lightningHex)
+        local light=fromHex(saved.lightningHex)
         if light then
             for _,original in ipairs({corona,filament,COL_BOLT_CORE}) do
                 paletteMap[original]=shade(corona,original,light)
@@ -1567,7 +1564,7 @@ local function saveColorSetting(key,value)
     refreshPalette()
 end
 local colorCallbacks={}
-local colorVersions={lightning=0}
+local colorVersions={}
 local colorWidgets={}
 local resettingColor={}
 for _,mode in ipairs(modes) do
@@ -1640,46 +1637,26 @@ local function drawMenu(tab)
         end)
         colorWidgets[mode]=types:ColorPicker("wt_type_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
         if mode=="Thunder" and Config.Mode=="Thunder" then
+            local boltColor=fromHex(saved.lightningHex) or corona
+            types:Toggle("wt_bolt_tint","Lightning color",saved.lightning=="Custom",function(v)
+                saveColorSetting("lightning",v and "Custom" or "Original")
+            end)
+            types:ColorPicker("wt_bolt_rgb",boltColor.R,boltColor.G,boltColor.B,1,function(color)
+                if not color then return end
+                saveColorSetting("lightningHex",toHex(color))
+                if saved.lightning~="Custom" then
+                    saveColorSetting("lightning","Custom")
+                    pcall(function() UI.SetValue("wt_bolt_tint",true) end)
+                end
+            end)
             types:Toggle("wt_lightning_fade","Lightning fade time",saved.lightningFade,function(v)
                 Config.setLightningFade(v)
                 rebuildMenu=true
             end)
             if saved.lightningFade then
-                types:SliderInt("wt_lightning_fade_ms","Fade time (ms)",100,2000,
+                types:SliderInt("wt_lightning_fade_ms","Fade time (ms)",1,2000,
                     saved.lightningFadeMs,Config.setLightningFadeMs)
             end
-            types:Combo("wt_lightning","Lightning color",lightningOptions,
-                comboIndex(lightningOptions,saved.lightning),function(index,label)
-                    local name=label or lightningOptions[index+1]
-                    for _,option in ipairs(lightningOptions) do
-                        if option==name then
-                            if saved.lightning==name then return end
-                            saveColorSetting("lightning",name)
-                            colorVersions.lightning=colorVersions.lightning+1
-                            rebuildMenu=true
-                            return
-                        end
-                    end
-                end)
-            local c=lightningColors[saved.lightning] or
-                (saved.lightning=="Custom" and fromHex(saved.lightningHex)) or corona
-            types:Toggle("wt_custom_lightning","Custom lightning",saved.lightning=="Custom",function(v)
-                if not v and saved.lightning=="Custom" then
-                    saveColorSetting("lightning","Original")
-                    colorVersions.lightning=colorVersions.lightning+1
-                    rebuildMenu=true
-                end
-            end)
-            types:ColorPicker("wt_lightning_picker_"..colorVersions.lightning,c.R,c.G,c.B,1,function(color)
-                if color and color.R and color.G and color.B then
-                    saveColorSetting("lightningHex",toHex(color))
-                    if saved.lightning~="Custom" then
-                        saveColorSetting("lightning","Custom")
-                        pcall(function() UI.SetValue("wt_lightning",4) end)
-                        pcall(function() UI.SetValue("wt_custom_lightning",true) end)
-                    end
-                end
-            end)
         end
     end
     local effects = tab:Section("Effects","Right")
