@@ -985,7 +985,7 @@ local function drawBolt(bolt,dt,camera)
     if Config.range2(bolt.foot.X,bolt.foot.Z) > Config.MAX_RENDER_DISTANCE^2 then return false end
     bolt.age = bolt.age + dt
     local age = bolt.age
-    local fadeSeconds=(Config.LIGHTNING_FADE_CUSTOM and Config.LIGHTNING_FADE_MS or 405)/1000
+    local fadeSeconds=Config.LIGHTNING_FADE_MS/1000
     if age>=0.055+fadeSeconds then return false end
     local light = (1-math.max(0,age-0.055)/fadeSeconds)^2
     for j,path in ipairs(bolt.paths) do
@@ -1509,7 +1509,7 @@ selectQuality=bind("quality","Balanced",selectQuality,qualities)
 setWind=bind("wind",true,setWind)
 setLandings=bind("landings",true,setLandings)
 setFlash=bind("flash",false,setFlash)
-Config.setLightningFade=bind("lightningFade",false,function(v) Config.LIGHTNING_FADE_CUSTOM=v end)
+if loaded.lightningFade=="false" then loaded.lightningFadeMs=nil end
 Config.setLightningFadeMs=bind("lightningFadeMs",405,function(v) Config.LIGHTNING_FADE_MS=v end,nil,1,2000)
 -- Each mode keeps its own color. Original palettes remain available for reset.
 local colorModes = {
@@ -1542,11 +1542,9 @@ local function shade(base,original,chosen)
 end
 -- Preserve colors saved by the older preset menu.
 local legacyBolt={Ice="64C8FF",Violet="B473FF",Gold="FFC355"}
-fields[#fields+1]="lightning"
 fields[#fields+1]="lightningHex"
-saved.lightning=(loaded.lightning=="Custom" or legacyBolt[loaded.lightning]) and "Custom" or "Original"
 saved.lightningHex=legacyBolt[loaded.lightning] or
-    (fromHex(loaded.lightningHex) and loaded.lightningHex) or toHex(corona)
+    (loaded.lightning~="Original" and fromHex(loaded.lightningHex) and loaded.lightningHex) or toHex(corona)
 local rebuildMenu=false
 local function refreshPalette()
     paletteMap={}
@@ -1559,7 +1557,7 @@ local function refreshPalette()
             paletteMap[original]=shade(base,original,chosen)
         end
     end
-    if mode=="Thunder" and saved.lightning~="Original" then
+    if mode=="Thunder" and saved.lightningHex~=toHex(corona) then
         local light=fromHex(saved.lightningHex)
         if light then
             for _,original in ipairs({corona,filament,COL_BOLT_CORE}) do
@@ -1646,31 +1644,24 @@ local function drawMenu(tab)
         local cb=colorCallbacks[mode]
         local c=fromHex(saved["color"..mode]) or colorBase[mode]
         local version=colorVersions[mode] or 0
-        types:Toggle("wt_type_"..mode,mode,Config.Mode==mode,function(v)
+        local thunder=mode=="Thunder" and Config.Mode=="Thunder"
+        types:Toggle("wt_type_"..mode,thunder and "Thunder (Rain / Lightning)" or mode,Config.Mode==mode,function(v)
             chooseWeather(index,mode,v)
         end)
-        colorWidgets[mode]=types:ColorPicker("wt_type_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
-        if mode=="Thunder" and Config.Mode=="Thunder" then
-            local boltColor=fromHex(saved.lightningHex) or corona
-            types:Toggle("wt_bolt_tint","Lightning color",saved.lightning=="Custom",function(v)
-                saveColorSetting("lightning",v and "Custom" or "Original")
-            end)
-            types:ColorPicker("wt_bolt_rgb",boltColor.R,boltColor.G,boltColor.B,1,function(color)
-                if not color then return end
-                saveColorSetting("lightningHex",toHex(color))
-                if saved.lightning~="Custom" then
-                    saveColorSetting("lightning","Custom")
-                    pcall(function() UI.SetValue("wt_bolt_tint",true) end)
-                end
-            end)
-            types:Toggle("wt_lightning_fade","Lightning fade time",saved.lightningFade,function(v)
-                Config.setLightningFade(v)
-                rebuildMenu=true
-            end)
-            if saved.lightningFade then
-                types:SliderInt("wt_lightning_fade_ms","Fade time (ms)",1,2000,
-                    saved.lightningFadeMs,Config.setLightningFadeMs)
-            end
+        local pickerId="wt_type_color_"..mode.."_"..version
+        if thunder then
+            local bolt=fromHex(saved.lightningHex) or corona
+            colorWidgets[mode]=nil
+            types:ColorPicker2(pickerId,{c.R,c.G,c.B,1},"wt_bolt_rgb",{bolt.R,bolt.G,bolt.B,1},
+                function(rainColor,_,boltColor)
+                    if resettingColor[mode] then return end
+                    if rainColor then cb.pick(rainColor) end
+                    if boltColor then saveColorSetting("lightningHex",toHex(boltColor)) end
+                end)
+            types:SliderInt("wt_lightning_fade_ms","Lightning fade time (Default is 405 ms)",1,2000,
+                saved.lightningFadeMs,Config.setLightningFadeMs)
+        else
+            colorWidgets[mode]=types:ColorPicker(pickerId,c.R,c.G,c.B,1,cb.pick)
         end
     end
     local effects = tab:Section("Effects","Right")
