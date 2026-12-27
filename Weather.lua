@@ -1590,13 +1590,14 @@ local function drawMenu(tab)
     effects:Toggle("wt_land","Landing effects",saved.landings,setLandings)
     effects:Toggle("wt_tfe","Thunder screen flash",saved.flash,setFlash)
     local colors=tab:Section("Weather colors","Right")
-    local mode=Config.Mode
-    local cb=colorCallbacks[mode]
-    local c=fromHex(saved["color"..mode]) or colorBase[mode]
-    local version=colorVersions[mode] or 0
-    colors:Toggle("wt_custom_"..mode.."_"..version,"Custom "..mode.." color",saved["custom"..mode],cb.toggle)
-    colors:ColorPicker("wt_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
-    colors:Button("Reset "..mode.." color",cb.reset)
+    for _,mode in ipairs(modes) do
+        local cb=colorCallbacks[mode]
+        local c=fromHex(saved["color"..mode]) or colorBase[mode]
+        local version=colorVersions[mode] or 0
+        colors:Toggle("wt_custom_"..mode.."_"..version,"Custom "..mode.." color",saved["custom"..mode],cb.toggle)
+        colors:ColorPicker("wt_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
+        colors:Button("Reset "..mode.." color",cb.reset)
+    end
 end
 pcall(function() UI.AddTab("Weather",drawMenu) end)
 
