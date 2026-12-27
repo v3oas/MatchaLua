@@ -1601,7 +1601,7 @@ for _,mode in ipairs(modes) do
             saveColorSetting(colorKey,defaultHex)
             resettingColor[mode]=true
             local widget=colorWidgets[mode]
-            local id="wt_type_color_"..mode.."_"..(colorVersions[mode] or 0)
+            local id=(mode=="Thunder" and "wt_storm_rain_v2_" or "wt_type_color_"..mode.."_")..(colorVersions[mode] or 0)
             if widget then pcall(function() widget:SetValue(colorBase[mode]) end) end
             pcall(function() UI.SetValue(id,colorBase[mode]) end)
             resettingColor[mode]=nil
@@ -1639,26 +1639,26 @@ local function drawMenu(tab)
     scene:SliderInt("wt_visibility_pct","Visibility (%)",20,100,saved.visibility,setVisibility)
     scene:SliderInt("wt_distance","Render distance (studs)",10,1000,saved.distance,setDistance)
     scene:Combo("wt_quality","Quality",qualities,comboIndex(qualities,saved.quality),selectQuality)
-    local types=tab:Section("Weather types","Left")
+    local types=tab:Section("Weather types  v2","Left")
     for index,mode in ipairs(modes) do
         local cb=colorCallbacks[mode]
         local c=fromHex(saved["color"..mode]) or colorBase[mode]
         local version=colorVersions[mode] or 0
         local thunder=mode=="Thunder" and Config.Mode=="Thunder"
-        types:Toggle("wt_type_"..mode,thunder and "Thunder (Rain / Lightning)" or mode,Config.Mode==mode,function(v)
+        types:Toggle("wt_type_"..mode,thunder and "Thunder  -  Rain / Lightning" or mode,Config.Mode==mode,function(v)
             chooseWeather(index,mode,v)
         end)
-        local pickerId="wt_type_color_"..mode.."_"..version
+        local pickerId=(thunder and "wt_storm_rain_v2_" or "wt_type_color_"..mode.."_")..version
         if thunder then
             local bolt=fromHex(saved.lightningHex) or corona
             colorWidgets[mode]=nil
-            types:ColorPicker2(pickerId,{c.R,c.G,c.B,1},"wt_bolt_rgb",{bolt.R,bolt.G,bolt.B,1},
+            types:ColorPicker2(pickerId,{c.R,c.G,c.B,1},"wt_storm_bolt_v2",{bolt.R,bolt.G,bolt.B,1},
                 function(rainColor,_,boltColor)
                     if resettingColor[mode] then return end
                     if rainColor then cb.pick(rainColor) end
                     if boltColor then saveColorSetting("lightningHex",toHex(boltColor)) end
                 end)
-            types:SliderInt("wt_lightning_fade_ms","Lightning fade time (Default is 405 ms)",1,2000,
+            types:SliderInt("wt_storm_duration_v2","Lightning fade time (Default is 405 ms)",1,2000,
                 saved.lightningFadeMs,Config.setLightningFadeMs)
         else
             colorWidgets[mode]=types:ColorPicker(pickerId,c.R,c.G,c.B,1,cb.pick)
