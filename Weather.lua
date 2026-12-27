@@ -978,8 +978,9 @@ local function drawBolt(bolt,dt,camera)
     if (bolt.foot-frameCamera).Magnitude > Config.MAX_RENDER_DISTANCE then return false end
     bolt.age = bolt.age + dt
     local age = bolt.age
-    if age>=0.46 then return false end
-    local light = (1-math.max(0,age-0.055)/0.405)^2
+    local fadeSeconds=(Config.LIGHTNING_FADE_CUSTOM and Config.LIGHTNING_FADE_MS or 405)/1000
+    if age>=0.055+fadeSeconds then return false end
+    local light = (1-math.max(0,age-0.055)/fadeSeconds)^2
     for j,path in ipairs(bolt.paths) do
         local main = j==1
         local growth = math.clamp((age-path.offset*0.055)/(main and 0.055 or 0.075),0,1)
@@ -1494,6 +1495,8 @@ selectQuality=bind("quality","Balanced",selectQuality,qualities)
 setWind=bind("wind",true,setWind)
 setLandings=bind("landings",true,setLandings)
 setFlash=bind("flash",false,setFlash)
+Config.setLightningFade=bind("lightningFade",false,function(v) Config.LIGHTNING_FADE_CUSTOM=v end)
+Config.setLightningFadeMs=bind("lightningFadeMs",405,function(v) Config.LIGHTNING_FADE_MS=v end,nil,100,2000)
 -- Each mode keeps its own color. Original palettes remain available for reset.
 local colorModes = {
     Rain={COL_RAIN,COL_SPLASH},
@@ -1637,6 +1640,14 @@ local function drawMenu(tab)
         end)
         colorWidgets[mode]=types:ColorPicker("wt_type_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
         if mode=="Thunder" and Config.Mode=="Thunder" then
+            types:Toggle("wt_lightning_fade","Lightning fade time",saved.lightningFade,function(v)
+                Config.setLightningFade(v)
+                rebuildMenu=true
+            end)
+            if saved.lightningFade then
+                types:SliderInt("wt_lightning_fade_ms","Fade time (ms)",100,2000,
+                    saved.lightningFadeMs,Config.setLightningFadeMs)
+            end
             types:Combo("wt_lightning","Lightning color",lightningOptions,
                 comboIndex(lightningOptions,saved.lightning),function(index,label)
                     local name=label or lightningOptions[index+1]
