@@ -1546,6 +1546,8 @@ local function saveColorSetting(key,value)
 end
 local colorCallbacks={}
 local colorVersions={}
+local colorWidgets={}
+local resettingColor={}
 for _,mode in ipairs(modes) do
     local customKey,colorKey="custom"..mode,"color"..mode
     fields[#fields+1]=customKey
@@ -1556,14 +1558,22 @@ for _,mode in ipairs(modes) do
     colorCallbacks[mode]={
         toggle=function(v) saveColorSetting(customKey,v==true) end,
         pick=function(c)
+            if resettingColor[mode] then return end
             if c and c.R and c.G and c.B then
-                saveColorSetting(colorKey,toHex(c))
-                saveColorSetting(customKey,true)
+                local hex=toHex(c)
+                saveColorSetting(colorKey,hex)
+                saveColorSetting(customKey,hex~=defaultHex)
             end
         end,
         reset=function()
             saveColorSetting(customKey,false)
             saveColorSetting(colorKey,defaultHex)
+            resettingColor[mode]=true
+            local widget=colorWidgets[mode]
+            local id="wt_type_color_"..mode.."_"..(colorVersions[mode] or 0)
+            if widget then pcall(function() widget:SetValue(colorBase[mode]) end) end
+            pcall(function() UI.SetValue(id,colorBase[mode]) end)
+            resettingColor[mode]=nil
             colorVersions[mode]=(colorVersions[mode] or 0)+1
         end
     }
@@ -1604,7 +1614,7 @@ local function drawMenu(tab)
         types:Toggle("wt_type_"..mode,mode,Config.Mode==mode,function(v)
             chooseWeather(index,mode,v)
         end)
-        types:ColorPicker("wt_type_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
+        colorWidgets[mode]=types:ColorPicker("wt_type_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
     end
     local effects = tab:Section("Effects","Right")
     effects:Toggle("wt_wind","Wind gusts",saved.wind,setWind)
