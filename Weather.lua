@@ -69,7 +69,7 @@ local Config = {
 }
 
 
-local OCCLUSION_INTERVAL = 0.04
+local OCCLUSION_INTERVAL = 0.055
 local SNOW_OCCLUSION_INTERVAL = 0.19
 local frameCenter, frameCamera
 local elapsed, hidden = 0, false
@@ -295,26 +295,67 @@ local function isOccluded(target, camera)
     return (hit.Position - origin).Magnitude < mag - 0.015
 end
 
--- Recheck moving sightlines even while the timer is still valid.
-function Config.rainBlocked(item,top,bottom,camera)
-    if item.sightUntil and elapsed<item.sightUntil and
-       (frameCamera-item.eye).Magnitude<0.35 and (top-item.sample).Magnitude<2 then
+-- Cache only blocked directions across drops. A clear sample never clears a neighbour.
+do
+    local cells,epoch={},0
+    local eye,roofEye,roofAt=nil,nil,0
+    local covered=false
+    function Config.underCover()
+        if not eye or (frameCamera-eye).Magnitude>0.6 then
+            epoch=epoch+1
+            eye=frameCamera
+        end
+        if elapsed>=roofAt or not roofEye or (frameCamera-roofEye).Magnitude>1 then
+            roofEye,roofAt=frameCamera,elapsed+0.12
+            local hit=Workspace:Raycast(frameCamera,Vector3.new(0,100,0),occlusionParams)
+            covered=hit and isHitVisible(hit) and hit.Normal.Y < -0.35
+        end
+        return covered
+    end
+
+    local function hiddenPoint(pos,margin)
+        local delta=pos-frameCamera
+        local d=delta.Magnitude
+        if d<0.05 then return true end
+        local k=14/d
+        local key=math.floor(delta.X*k)*1024+math.floor(delta.Y*k)*32+math.floor(delta.Z*k)
+        local cell=cells[key]
+        if cell and cell.epoch==epoch and cell.untilTime>elapsed and d+margin>=cell.depth then
+            return true
+        end
+        -- Extend beyond the target to catch streaks embedded in the surface.
+        local hit=Workspace:Raycast(frameCamera,delta*(1+margin/d),occlusionParams)
+        if not hit then return false end
+        local depth=(hit.Position-frameCamera).Magnitude
+        if depth>d+margin then return false end
+        if math.abs(hit.Normal.Y)<0.65 then
+            cell=cell or {}
+            cells[key]=cell
+            cell.epoch,cell.untilTime,cell.depth=epoch,elapsed+0.11,depth
+        end
+        return true
+    end
+
+    function Config.rainBlocked(item,top,bottom,camera)
+        if item.sightUntil and elapsed<item.sightUntil and item.eyeEpoch==epoch and
+           (item.hiddenByWall or (top-item.sample).Magnitude<2.6) then
+            return item.hiddenByWall
+        end
+        item.eyeEpoch,item.sample=epoch,top
+        item.hiddenByWall=hiddenPoint(bottom,0.025) or hiddenPoint(top,0.12)
+        item.sightUntil=elapsed+(item.hiddenByWall and 0.10 or OCCLUSION_INTERVAL)
         return item.hiddenByWall
     end
-    item.eye,item.sample=frameCamera,top
-    item.hiddenByWall=isOccluded(top,camera) or isOccluded(bottom,camera)
-    item.sightUntil=elapsed+(item.hiddenByWall and 0.075 or OCCLUSION_INTERVAL)
-    return item.hiddenByWall
-end
 
-function Config.impactBlocked(item,pos,camera)
-    if not item.impactUntil or elapsed>=item.impactUntil or
-       (frameCamera-item.impactEye).Magnitude>0.25 or (pos-item.impactPoint).Magnitude>0.1 then
-        item.impactEye,item.impactPoint=frameCamera,pos
-        item.impactHidden=isOccluded(pos,camera)
-        item.impactUntil=elapsed+0.055
+    function Config.impactBlocked(item,pos,camera)
+        if not item.impactUntil or elapsed>=item.impactUntil or item.impactEpoch~=epoch or
+           (pos-item.impactPoint).Magnitude>0.1 then
+            item.impactEpoch,item.impactPoint=epoch,pos
+            item.impactHidden=hiddenPoint(pos,0)
+            item.impactUntil=elapsed+0.08
+        end
+        return item.impactHidden
     end
-    return item.impactHidden
 end
 
 local COL_SNOW_ARM  = Color3.fromRGB(200, 220, 255)
@@ -918,13 +959,9 @@ local function tickRain(dt, camPos, camera, target)
                             local sx,sy=b.X-a.X,b.Y-a.Y
                             local length=math.sqrt(sx*sx+sy*sy)
                             local minimum=(Config.Mode=="Drizzle" and 3.2 or 6.5)*size
-                            if length<minimum and not drop.Impact then
-                                if length>0.15 then
-                                    local k=minimum/length
-                                    b=Vector2.new(a.X+sx*k,a.Y+sy*k)
-                                else
-                                    b=Vector2.new(a.X+minimum*0.16,a.Y+minimum)
-                                end
+                            if length<minimum and not drop.Impact and length>0.15 then
+                                local k=math.min(2.5,minimum/length)
+                                b=Vector2.new(a.X+sx*k,a.Y+sy*k)
                             end
                             if not Config.rainBlocked(drop,top,bottom,camera) then
                                 if drop.LastSize~=size or drop.LastVisibility~=visibility then
@@ -1325,7 +1362,7 @@ local function distantWeather(camera,cam,dt)
                                         local len=math.sqrt(ux*ux+uy*uy)
                                         local minLen=(mode=="Drizzle" and 3.2 or 6)*size
                                         if len>0.15 and len<minLen then
-                                            b=Vector2.new(sc.X+ux*minLen/len,sc.Y+uy*minLen/len)
+                                            b=Vector2.new(sc.X+ux*math.min(3,minLen/len),sc.Y+uy*math.min(3,minLen/len))
                                         end
                                         stroke(sc,b,color,1,a*0.9)
                                     end
@@ -1784,6 +1821,17 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
     else
         if #s_flakes > 0 then clearFlakes() end
         if #fireflies > 0 then clearFireflies() end
+        if Config.underCover() then
+            for _,drop in ipairs(drops) do
+                if drop.Showing then drop.Line.Visible=false end
+                drop.Showing,drop.SplashAge,drop.sightUntil=false,-1,nil
+            end
+            if flashSquare then flashSquare.Visible=false end
+            flashAge=-1
+            if #activeBolts>0 then activeBolts={} end
+            hideUnused(prevLines,prevCircles,prevTris)
+            return
+        end
         local rainCount = Config.RAIN_COUNT
         if Config.Mode == "Thunder" then
             rainCount = math.floor(rainCount * Config.THUNDER_COUNT_MULT)
