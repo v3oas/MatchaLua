@@ -172,7 +172,8 @@ end
 
 local saveOnCleanup
 _G.WeatherCleanup = function()
-    if saveOnCleanup then saveOnCleanup() end
+    Config.stopped=true
+    if saveOnCleanup then pcall(saveOnCleanup) end
     pcall(function()
         if cleanupConnection then cleanupConnection:Disconnect() end
     end)
@@ -290,7 +291,6 @@ local function isOccluded(target, camera)
 
     local hit = raycastVisible(origin, direction, occlusionParams)
     if not hit then return false end
-
     return (hit.Position - origin).Magnitude < mag - 0.1
 end
 
@@ -755,6 +755,7 @@ local function startSplash(drop, hit)
     drop.SplashNormal   = hit.Normal
     drop.SplashAge      = 0
     drop.SplashCheck = 0
+    drop.SplashEye=nil
     drop.Right = nil
 end
 
@@ -779,16 +780,20 @@ local function updateSplash(drop, dt, camera)
     local reach=Config.MAX_RENDER_DISTANCE
     local radial=math.sqrt(Config.range2(center.X,center.Z))
     if radial>=reach then return end
+    local fade = (1-alpha)^1.35 * math.min(1,(reach-radial)/math.max(12,reach*0.22))
+    if fade<0.04 then return end
+    if drop.SplashHidden and elapsed<drop.SplashCheck then return end
     local centerScreen, centerVisible = project(center)
     if not centerVisible then return end
     if elapsed >= drop.SplashCheck then
-        drop.SplashHidden = isOccluded(center, camera)
-        drop.SplashCheck = elapsed + 0.09
+        if not drop.SplashEye or (frameCamera-drop.SplashEye).Magnitude>0.08 then
+            drop.SplashHidden=isOccluded(center,camera)
+            drop.SplashEye=frameCamera
+        end
+        drop.SplashCheck=elapsed+0.09
     end
     if drop.SplashHidden then return end
     splashBudget = splashBudget - 1
-    local fade = (1-alpha)^1.35 * math.min(1,(reach-radial)/math.max(12,reach*0.22))
-    if fade<0.04 then return end
     local radius=Config.SPLASH_SIZE*size*(1-(1-alpha)^2)*2.1
     local pixels=radius*(fast and focus or 600)/math.max(0.1,dist)
     if quality=="Low" then
@@ -871,6 +876,10 @@ local function tickRain(dt, camPos, camera, target)
     ).Unit
     ensureDropsCount(target)
     local rainOffset = rainDir * (Config.RAIN_LENGTH * size)
+    local travel=Config.RAIN_BASE_SPEED*speedMul*dt
+    local slopeX,slopeZ=rainDir.X/-rainDir.Y,rainDir.Z/-rainDir.Y
+    local minimum=(Config.Mode=="Drizzle" and 3.2 or 6.5)*size
+    local minSquared=minimum*minimum
     local maxRenderSqr = Config.MAX_RENDER_DISTANCE * Config.MAX_RENDER_DISTANCE
 
     for _, drop in ipairs(drops) do
@@ -881,8 +890,20 @@ local function tickRain(dt, camPos, camera, target)
                 respawn(drop,true)
             end
         else
-            local movement = rainDir * (Config.RAIN_BASE_SPEED * drop.SpeedMul * speedMul * dt)
-            local hit = advance(drop, movement, dt, 0.29)
+            -- Reuse the predicted impact until wind changes the trajectory.
+            local distance=travel*drop.SpeedMul
+            if not drop.ProbeLeft or math.abs(slopeX-drop.SlopeX)+math.abs(slopeZ-drop.SlopeZ)>0.012 then
+                drop.SlopeX,drop.SlopeZ=slopeX,slopeZ
+                drop.ProbeLeft=true
+                local span=math.max(distance,(drop.Position.Y-drop.floorLimit)/-rainDir.Y)
+                drop.Impact=raycastVisible(drop.Position,rainDir*span,groundParams)
+            end
+            local p=drop.Position
+            local y=p.Y+rainDir.Y*distance
+            local hit=drop.Impact and y<=drop.Impact.Position.Y and drop.Impact
+            if not hit then
+                drop.Position=Vector3.new(p.X+rainDir.X*distance,y,p.Z+rainDir.Z*distance)
+            end
             if hit or drop.Position.Y <= drop.floorLimit then
                 if hit then startSplash(drop, hit) end
                 respawn(drop)
@@ -898,9 +919,9 @@ local function tickRain(dt, camPos, camera, target)
                         local b, inView = project(bottom)
                         if inView then
                             local sx,sy=b.X-a.X,b.Y-a.Y
-                            local length=math.sqrt(sx*sx+sy*sy)
-                            local minimum=(Config.Mode=="Drizzle" and 3.2 or 6.5)*size
-                            if length<minimum then
+                            local len2=sx*sx+sy*sy
+                            if len2<minSquared then
+                                local length=math.sqrt(len2)
                                 if length>0.15 then
                                     local k=minimum/length
                                     b=Vector2.new(a.X+sx*k,a.Y+sy*k)
@@ -988,11 +1009,19 @@ local function drawBolt(bolt,dt,camera)
     local fadeSeconds=Config.LIGHTNING_FADE_MS/1000
     if age>=0.055+fadeSeconds then return false end
     local light = (1-math.max(0,age-0.055)/fadeSeconds)^2
+    if light*visibility*255<0.5 then return false end
     for j,path in ipairs(bolt.paths) do
         local main = j==1
         local growth = math.clamp((age-path.offset*0.055)/(main and 0.055 or 0.075),0,1)
-        local refresh = elapsed>=path.refresh
-        if refresh then path.refresh = elapsed+0.09 end
+        local refresh=false
+        if elapsed>=path.refresh then
+            refresh=not path.eye or (frameCamera-path.eye).Magnitude>0.08 or elapsed>=(path.expire or 0)
+            if refresh then
+                path.eye,path.expire=frameCamera,elapsed+0.35
+                path.blocked={}
+            end
+            path.refresh=elapsed+0.09
+        end
         local prev,ok = project(path[1])
         for i=2,1+math.floor(growth*(#path-1)) do
             local cur,visible = project(path[i])
@@ -1305,9 +1334,10 @@ local function distantWeather(camera,cam,dt)
                                     else b,ok=WorldToScreen(pos+tail) end
                                     if ok then
                                         local ux,uy=b.X-sc.X,b.Y-sc.Y
-                                        local len=math.sqrt(ux*ux+uy*uy)
+                                        local len2=ux*ux+uy*uy
                                         local minLen=(mode=="Drizzle" and 3.2 or 6)*size
-                                        if len>0.15 and len<minLen then
+                                        if len2>0.0225 and len2<minLen*minLen then
+                                            local len=math.sqrt(len2)
                                             b=Vector2.new(sc.X+ux*minLen/len,sc.Y+uy*minLen/len)
                                         end
                                         stroke(sc,b,color,1,a*0.9)
@@ -1576,7 +1606,7 @@ local function saveColorSetting(key,value)
     refreshPalette()
 end
 local colorCallbacks={}
-local colorVersions={}
+local colorVersions={bolt=fromHex(saved.lightningHex) or corona}
 local colorWidgets={}
 local resettingColor={}
 for _,mode in ipairs(modes) do
@@ -1587,16 +1617,18 @@ for _,mode in ipairs(modes) do
     local defaultHex=toHex(colorBase[mode])
     saved[colorKey]=saved[customKey] and fromHex(loaded[colorKey]) and loaded[colorKey] or defaultHex
     colorCallbacks[mode]={
-        toggle=function(v) saveColorSetting(customKey,v==true) end,
+        swatch=fromHex(saved[colorKey]) or colorBase[mode],
         pick=function(c)
             if resettingColor[mode] then return end
             if c and c.R and c.G and c.B then
+                colorCallbacks[mode].swatch=c
                 local hex=toHex(c)
                 saveColorSetting(colorKey,hex)
                 saveColorSetting(customKey,hex~=defaultHex)
             end
         end,
         reset=function()
+            colorCallbacks[mode].swatch=colorBase[mode]
             saveColorSetting(customKey,false)
             saveColorSetting(colorKey,defaultHex)
             resettingColor[mode]=true
@@ -1642,7 +1674,7 @@ local function drawMenu(tab)
     local types=tab:Section("Weather types  v2","Left")
     for index,mode in ipairs(modes) do
         local cb=colorCallbacks[mode]
-        local c=fromHex(saved["color"..mode]) or colorBase[mode]
+        local c=cb.swatch
         local version=colorVersions[mode] or 0
         local thunder=mode=="Thunder" and Config.Mode=="Thunder"
         types:Toggle("wt_type_"..mode,thunder and "Thunder  -  Rain / Lightning" or mode,Config.Mode==mode,function(v)
@@ -1650,13 +1682,13 @@ local function drawMenu(tab)
         end)
         local pickerId=(thunder and "wt_storm_rain_v2_" or "wt_type_color_"..mode.."_")..version
         if thunder then
-            local bolt=fromHex(saved.lightningHex) or corona
+            local bolt=colorVersions.bolt
             colorWidgets[mode]=nil
             types:ColorPicker2(pickerId,{c.R,c.G,c.B,1},"wt_storm_bolt_v2",{bolt.R,bolt.G,bolt.B,1},
                 function(rainColor,_,boltColor)
                     if resettingColor[mode] then return end
                     if rainColor then cb.pick(rainColor) end
-                    if boltColor then saveColorSetting("lightningHex",toHex(boltColor)) end
+                    if boltColor then colorVersions.bolt=boltColor; saveColorSetting("lightningHex",toHex(boltColor)) end
                 end)
             types:SliderInt("wt_storm_duration_v2","Lightning fade time (Default is 405 ms)",1,2000,
                 saved.lightningFadeMs,Config.setLightningFadeMs)
@@ -1677,6 +1709,7 @@ nextBoltTimer = randf(Config.THUNDER_BOLT_MIN_INTERVAL, Config.THUNDER_BOLT_MAX_
 gustNextTimer = randf(Config.GUST_MIN_INTERVAL, Config.GUST_MAX_INTERVAL)
 
 cleanupConnection = RunService.RenderStepped:Connect(function(dt)
+    if Config.stopped then return end
     if rebuildMenu then
         rebuildMenu=false
         pcall(function()
