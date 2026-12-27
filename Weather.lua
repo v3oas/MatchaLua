@@ -1498,14 +1498,14 @@ setFlash=bind("flash",false,setFlash)
 local colorModes = {
     Rain={COL_RAIN,COL_SPLASH},
     Drizzle={COL_RAIN,COL_SPLASH},
-    Thunder={COL_RAIN,COL_SPLASH,corona,filament,COL_BOLT_CORE},
+    Thunder={COL_RAIN,COL_SPLASH},
     Snow={COL_SNOW_CORE,COL_SNOW_ARM,COL_SNOW_LAND},
     Blizzard={COL_SNOW_CORE,COL_SNOW_ARM,COL_SNOW_LAND},
     Blossoms={rose,blush,pollen},
     Fireflies={gold,honey,lime,COL_FIREFLY_CORE}
 }
 -- The first entry may be white, so choose a useful accent as the reference.
-local colorBase = {Rain=COL_RAIN,Drizzle=COL_RAIN,Thunder=corona,
+local colorBase = {Rain=COL_RAIN,Drizzle=COL_RAIN,Thunder=COL_RAIN,
     Snow=COL_SNOW_ARM,Blizzard=COL_SNOW_ARM,Blossoms=rose,Fireflies=gold}
 local function toHex(c)
     return string.format("%02X%02X%02X",math.floor(c.R*255+0.5),
@@ -1523,6 +1523,17 @@ local function shade(base,original,chosen)
     end
     return Color3.new(channel(chosen.R),channel(chosen.G),channel(chosen.B))
 end
+local lightningOptions={"Original","Ice","Violet","Gold","Custom"}
+local lightningColors={Ice=Color3.fromRGB(100,200,255),Violet=Color3.fromRGB(180,115,255),
+    Gold=Color3.fromRGB(255,195,85)}
+fields[#fields+1]="lightning"
+fields[#fields+1]="lightningHex"
+saved.lightning="Original"
+for _,name in ipairs(lightningOptions) do
+    if loaded.lightning==name then saved.lightning=name end
+end
+saved.lightningHex=fromHex(loaded.lightningHex) and loaded.lightningHex or toHex(corona)
+local rebuildMenu=false
 local function refreshPalette()
     paletteMap={}
     local mode=Config.Mode
@@ -1532,6 +1543,14 @@ local function refreshPalette()
         local base=colorBase[mode]
         for _,original in ipairs(colorModes[mode]) do
             paletteMap[original]=shade(base,original,chosen)
+        end
+    end
+    if mode=="Thunder" and saved.lightning~="Original" then
+        local light=lightningColors[saved.lightning] or fromHex(saved.lightningHex)
+        if light then
+            for _,original in ipairs({corona,filament,COL_BOLT_CORE}) do
+                paletteMap[original]=shade(corona,original,light)
+            end
         end
     end
     for _,drop in ipairs(drops) do
@@ -1554,7 +1573,7 @@ for _,mode in ipairs(modes) do
     fields[#fields+1]=colorKey
     saved[customKey]=loaded[customKey]=="true"
     local defaultHex=toHex(colorBase[mode])
-    saved[colorKey]=fromHex(loaded[colorKey]) and loaded[colorKey] or defaultHex
+    saved[colorKey]=saved[customKey] and fromHex(loaded[colorKey]) and loaded[colorKey] or defaultHex
     colorCallbacks[mode]={
         toggle=function(v) saveColorSetting(customKey,v==true) end,
         pick=function(c)
@@ -1575,6 +1594,7 @@ for _,mode in ipairs(modes) do
             pcall(function() UI.SetValue(id,colorBase[mode]) end)
             resettingColor[mode]=nil
             colorVersions[mode]=(colorVersions[mode] or 0)+1
+            rebuildMenu=true
         end
     }
 end
@@ -1590,6 +1610,7 @@ local function chooseWeather(index,mode,value)
     if value and Config.Mode~=mode then
         selectMode(index-1,mode)
         refreshPalette()
+        rebuildMenu=true
     end
     syncingTypes=true
     for _,name in ipairs(modes) do
@@ -1620,6 +1641,29 @@ local function drawMenu(tab)
     effects:Toggle("wt_wind","Wind gusts",saved.wind,setWind)
     effects:Toggle("wt_land","Landing effects",saved.landings,setLandings)
     effects:Toggle("wt_tfe","Thunder screen flash",saved.flash,setFlash)
+    if Config.Mode=="Thunder" then
+        effects:Combo("wt_lightning","Lightning color",lightningOptions,
+            comboIndex(lightningOptions,saved.lightning),function(index,label)
+                local name=label or lightningOptions[index+1]
+                for _,option in ipairs(lightningOptions) do
+                    if option==name then saveColorSetting("lightning",name) return end
+                end
+            end)
+        if saved.lightning=="Custom" then
+            local c=fromHex(saved.lightningHex) or corona
+            effects:Toggle("wt_custom_lightning","Custom lightning",true,function(v)
+                if not v then
+                    saveColorSetting("lightning","Original")
+                    rebuildMenu=true
+                end
+            end)
+            effects:ColorPicker("wt_lightning_picker",c.R,c.G,c.B,1,function(color)
+                if color and color.R and color.G and color.B then
+                    saveColorSetting("lightningHex",toHex(color))
+                end
+            end)
+        end
+    end
     local reset=tab:Section("Colors","Right")
     reset:Button("Reset selected weather color",function() colorCallbacks[Config.Mode].reset() end)
 end
@@ -1629,6 +1673,13 @@ nextBoltTimer = randf(Config.THUNDER_BOLT_MIN_INTERVAL, Config.THUNDER_BOLT_MAX_
 gustNextTimer = randf(Config.GUST_MIN_INTERVAL, Config.GUST_MAX_INTERVAL)
 
 cleanupConnection = RunService.RenderStepped:Connect(function(dt)
+    if rebuildMenu then
+        rebuildMenu=false
+        pcall(function()
+            UI.RemoveTab("Weather")
+            UI.AddTab("Weather",drawMenu)
+        end)
+    end
     if saveDelay then
         saveDelay=saveDelay-(dt or 0.016)
         if saveDelay<=0 then flushSettings() end
