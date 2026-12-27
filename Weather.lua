@@ -1559,7 +1559,6 @@ for _,mode in ipairs(modes) do
             if c and c.R and c.G and c.B then
                 saveColorSetting(colorKey,toHex(c))
                 saveColorSetting(customKey,true)
-                pcall(function() UI.SetValue("wt_custom_"..mode.."_"..(colorVersions[mode] or 0),true) end)
             end
         end,
         reset=function()
@@ -1575,35 +1574,44 @@ local function comboIndex(list,name)
     return 0
 end
 
-local displayedColorMode=Config.Mode
-local colorCheckTime=0
+local syncingTypes=false
+local function chooseWeather(index,mode,value)
+    if syncingTypes then return end
+    if value and Config.Mode~=mode then
+        selectMode(index-1,mode)
+        refreshPalette()
+    end
+    syncingTypes=true
+    for _,name in ipairs(modes) do
+        pcall(function() UI.SetValue("wt_type_"..name,name==Config.Mode) end)
+    end
+    syncingTypes=false
+end
 pcall(function() UI.RemoveTab("Weather") end)
 local function drawMenu(tab)
     local scene = tab:Section("Weather","Left")
     scene:Toggle("wt_en","Enabled",saved.enabled,setEnabled)
-    scene:Combo("wt_scene","Weather type",modes,comboIndex(modes,saved.weather),function(i,n) selectMode(i,n) refreshPalette() end)
     scene:Combo("wt_density","Amount",levels,comboIndex(levels,saved.amount),selectDensity)
     scene:SliderInt("wt_size_pct","Particle size (%)",65,180,saved.size,setSize)
     scene:SliderInt("wt_visibility_pct","Visibility (%)",20,100,saved.visibility,setVisibility)
     scene:SliderInt("wt_distance","Render distance (studs)",10,400,saved.distance,setDistance)
     scene:Combo("wt_quality","Quality",qualities,comboIndex(qualities,saved.quality),selectQuality)
+    local types=tab:Section("Weather types","Left")
+    for index,mode in ipairs(modes) do
+        local cb=colorCallbacks[mode]
+        local c=fromHex(saved["color"..mode]) or colorBase[mode]
+        local version=colorVersions[mode] or 0
+        types:Toggle("wt_type_"..mode,mode,Config.Mode==mode,function(v)
+            chooseWeather(index,mode,v)
+        end)
+        types:ColorPicker("wt_type_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
+    end
     local effects = tab:Section("Effects","Right")
     effects:Toggle("wt_wind","Wind gusts",saved.wind,setWind)
     effects:Toggle("wt_land","Landing effects",saved.landings,setLandings)
     effects:Toggle("wt_tfe","Thunder screen flash",saved.flash,setFlash)
-    local colors=tab:Section("Weather colors","Right")
-    local mode=displayedColorMode
-    local cb=colorCallbacks[mode]
-    local c=fromHex(saved["color"..mode]) or colorBase[mode]
-    local version=colorVersions[mode] or 0
-    local function selectedOnly(fn)
-        return function(...)
-            if Config.Mode==mode then fn(...) end
-        end
-    end
-    colors:Toggle("wt_custom_"..mode.."_"..version,"Custom "..mode.." color",saved["custom"..mode],selectedOnly(cb.toggle))
-    colors:ColorPicker("wt_color_"..mode.."_"..version,c.R,c.G,c.B,1,selectedOnly(cb.pick))
-    colors:Button("Reset "..mode.." color",selectedOnly(cb.reset))
+    local reset=tab:Section("Colors","Right")
+    reset:Button("Reset selected weather color",function() colorCallbacks[Config.Mode].reset() end)
 end
 pcall(function() UI.AddTab("Weather",drawMenu) end)
 
@@ -1611,11 +1619,6 @@ nextBoltTimer = randf(Config.THUNDER_BOLT_MIN_INTERVAL, Config.THUNDER_BOLT_MAX_
 gustNextTimer = randf(Config.GUST_MIN_INTERVAL, Config.GUST_MAX_INTERVAL)
 
 cleanupConnection = RunService.RenderStepped:Connect(function(dt)
-    colorCheckTime=colorCheckTime+(dt or 0.016)
-    if colorCheckTime>=1 then
-        colorCheckTime=colorCheckTime%1
-        displayedColorMode=Config.Mode
-    end
     if saveDelay then
         saveDelay=saveDelay-(dt or 0.016)
         if saveDelay<=0 then flushSettings() end
