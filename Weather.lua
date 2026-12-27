@@ -65,7 +65,7 @@ local Config = {
     FIREFLY_COUNT       = 30,
     FIREFLY_RADIUS = 26,
 
-    MAX_RENDER_DISTANCE = 400,
+    MAX_RENDER_DISTANCE = 1000,
 }
 
 
@@ -529,6 +529,11 @@ local function inFront(dx,dy,dz)
     local along=dx*forwardX+dz*forwardZ
     return math.abs(dy*(viewX*forwardX+viewZ*forwardZ)-along*viewY)<=depth*tanY
 end
+-- The player owns the weather field. Camera distance only affects projection and detail.
+function Config.range2(x,z)
+    local dx,dz=x-frameCenter.X,z-frameCenter.Z
+    return dx*dx+dz*dz
+end
 local function scatter(p,radius)
     local center=frameCenter
     local r=math.min(radius,math.max(8,Config.MAX_RENDER_DISTANCE*0.8))
@@ -652,13 +657,14 @@ local function tickSnow(dt, camPos, camera)
             local dz = f.Position.Z - camPos.Z
             local distSqr = dx*dx + dy*dy + dz*dz
 
-            if distSqr <= maxRenderSqr and distSqr < fadeLimit and inFront(dx,dy,dz) then
+            local radial2=Config.range2(f.Position.X,f.Position.Z)
+            if radial2 <= maxRenderSqr and radial2 < fadeLimit and inFront(dx,dy,dz) then
                 local sc, onScreen = projectParticle(f)
                 if onScreen then
                     if canSee(f, f.Position, camera) then
                         local dist = math.sqrt(distSqr)
                         local screen_r = size * math.clamp(f.Size * 185 / (dist + 4), 1.9, 6)
-                        local alpha = math.min(1,(1 - distSqr / fadeLimit) * 1.45)
+                        local alpha = math.min(1,(1 - radial2 / fadeLimit) * 1.45)
                         if alpha > 1.0 then alpha = 1.0 end
 
                         local petals = Config.Mode == "Blossoms"
@@ -771,7 +777,8 @@ local function updateSplash(drop, dt, camera)
     if not inFront(diff.X,diff.Y,diff.Z) then return end
     local dist = diff.Magnitude
     local reach=Config.MAX_RENDER_DISTANCE
-    if dist>=reach then return end
+    local radial=math.sqrt(Config.range2(center.X,center.Z))
+    if radial>=reach then return end
     local centerScreen, centerVisible = project(center)
     if not centerVisible then return end
     if elapsed >= drop.SplashCheck then
@@ -780,7 +787,7 @@ local function updateSplash(drop, dt, camera)
     end
     if drop.SplashHidden then return end
     splashBudget = splashBudget - 1
-    local fade = (1-alpha)^1.35 * math.min(1,(reach-dist)/math.max(12,reach*0.22))
+    local fade = (1-alpha)^1.35 * math.min(1,(reach-radial)/math.max(12,reach*0.22))
     if fade<0.04 then return end
     local radius=Config.SPLASH_SIZE*size*(1-(1-alpha)^2)*2.1
     local pixels=radius*(fast and focus or 600)/math.max(0.1,dist)
@@ -882,7 +889,7 @@ local function tickRain(dt, camPos, camera, target)
             else
                 local top = drop.Position
                 local dx, dy, dz = top.X - camPos.X, top.Y - camPos.Y, top.Z - camPos.Z
-                if inFront(dx,dy,dz) and dx*dx + dy*dy + dz*dz <= maxRenderSqr and
+                if inFront(dx,dy,dz) and Config.range2(top.X,top.Z) <= maxRenderSqr and
                    not (drop.CachedOccluded and drop.CheckAt and elapsed<drop.CheckAt) then
                     local a, visible = project(top)
                     if visible then
@@ -958,7 +965,7 @@ local function spawnBolt(playerPos)
     local ground = getGround(x,z,playerPos.Y)
     local foot = ground and ground.Position or Vector3.new(x,playerPos.Y,z)
 
-    if (foot-frameCamera).Magnitude > Config.MAX_RENDER_DISTANCE then return nil end
+    if Config.range2(foot.X,foot.Z) > Config.MAX_RENDER_DISTANCE^2 then return nil end
     local top = foot + Vector3.new(randf(-28,28),Config.THUNDER_BOLT_HEIGHT,randf(-28,28))
     local main = channel(top,foot,quality=="Low" and 4 or 5,22,0)
     local paths = {main}
@@ -975,7 +982,7 @@ local function spawnBolt(playerPos)
 end
 
 local function drawBolt(bolt,dt,camera)
-    if (bolt.foot-frameCamera).Magnitude > Config.MAX_RENDER_DISTANCE then return false end
+    if Config.range2(bolt.foot.X,bolt.foot.Z) > Config.MAX_RENDER_DISTANCE^2 then return false end
     bolt.age = bolt.age + dt
     local age = bolt.age
     local fadeSeconds=(Config.LIGHTNING_FADE_CUSTOM and Config.LIGHTNING_FADE_MS or 405)/1000
@@ -1128,7 +1135,7 @@ local function tickFireflies(dt,camPos,camera)
             local y=f.height+0.72*sin(t*1.42)
             local dy=ay+y
             local dist2=dx*dx+dy*dy+dz*dz
-            if dist2>0.36 and dist2<maxRange and inFront(dx,dy,dz) then
+            if dist2>0.36 and x*x+z*z<maxRange and inFront(dx,dy,dz) then
                 local pos,sc,visible
                 if fast then
                     sc,visible=screenXYZ(dx,dy,dz)
@@ -1175,11 +1182,15 @@ local function distantWeather(camera,cam,dt)
     end
     local high,low=quality=="High",quality=="Low"
     local count=math.floor((high and 92 or low and 32 or 62)*math.min(1.3,density^0.5))
+    -- Add a bounded third layer without spreading the inner drops thinner.
+    local innerCount=count
+    if limit>300 then count=count+math.floor(count*0.65) end
     local rate=high and 4 or low and 2 or 3
     fieldCredits=math.min(rate,fieldCredits+dt*60*rate)
     local budget=math.floor(fieldCredits)
     fieldCredits=fieldCredits-budget
-    local mid=math.min(limit,math.max(start*2.2,math.sqrt(start*limit)))
+    local middleLimit=math.min(limit,300)
+    local mid=math.min(middleLimit,math.max(start*2.2,math.sqrt(start*middleLimit)))
     local range2=limit*limit
     local cx,cz=center.X,center.Z
     local px,py,pz=cam.X,cam.Y,cam.Z
@@ -1190,13 +1201,13 @@ local function distantWeather(camera,cam,dt)
     local tail=rain and rainDir*(Config.RAIN_LENGTH*size*1.42)
     for i=1,count do
         local f=field[i]
-        if not f then
-            local outer=i%2==0 and limit>mid*1.15
-            local span=outer and limit or (limit>mid*1.15 and mid or limit)
+        if not f or f.far~=(i>innerCount) then
+            local outer=i%2==0 and middleLimit>mid*1.15
+            local span=i>innerCount and limit or (outer and middleLimit or mid)
 
-            local k=math.ceil(i/2)
+            local k=i>innerCount and i or math.ceil(i/2)
             local w=span*2
-            f={span=span,x=cx+w*((k*0.754877666+(i%2)*0.31)%1-0.5),
+            f={far=i>innerCount,span=span,x=cx+w*((k*0.754877666+(i%2)*0.31)%1-0.5),
                z=cz+w*((k*0.569840291+(i%2)*0.19)%1-0.5),
                phase=(i*0.618034)%1,rate=0.78+0.44*((i*0.35425)%1),
                nextCheck=0, floorAt=0}
@@ -1210,9 +1221,9 @@ local function distantWeather(camera,cam,dt)
             f.x,f.z,f.ground,f.nextCheck,f.floorAt=x,z,nil,0,0
         end
         local dx,dz=x-px,z-pz
-        local d2=dx*dx+dz*dz
+        local d2=Config.range2(x,z)
         if d2>start*start and d2<range2 and
-           (not viewX or dx*viewX+dz*viewZ+math.abs(viewY)*(height+20)>-6) then
+           (not viewX or dx*viewX+dz*viewZ+viewY*(center.Y-py)+math.abs(viewY)*(height+20)>-6) then
             if budget>0 and elapsed>=f.floorAt then
                 local hit=getGround(x,z,center.Y)
                 f.ground=hit and hit.Position.Y or f.ground or center.Y-3
@@ -1243,7 +1254,8 @@ local function distantWeather(camera,cam,dt)
                         local impact=Vector3.new(x+0.5*height*rainDir.X,f.ground+0.04,z+0.5*height*rainDir.Z)
                         local p,ok=project(impact)
                         local d=(impact-frameCamera).Magnitude
-                        if ok and d<limit and f.nextCheck>0 and not f.blocked and elapsed-f.nextCheck<0.12 then
+                        local radius=math.sqrt(Config.range2(impact.X,impact.Z))
+                        if ok and radius<limit and f.nextCheck>0 and not f.blocked and elapsed-f.nextCheck<0.12 then
                             local age=(u-0.93)/0.07
                             local r=math.max(4.5,(fast and focus or 600)*0.9/math.max(1,d))*math.sqrt(age)
                             local col=COL_SPLASH
@@ -1251,7 +1263,7 @@ local function distantWeather(camera,cam,dt)
                                 local a=k*math.pi/3
                                 local b=(k+1)*math.pi/3
                                 stroke(Vector2.new(p.X+math.cos(a)*r,p.Y+math.sin(a)*r*0.28),
-                                    Vector2.new(p.X+math.cos(b)*r,p.Y+math.sin(b)*r*0.28),col,1,0.9*(1-age)*math.min(1,(limit-d)/(limit*0.15)))
+                                    Vector2.new(p.X+math.cos(b)*r,p.Y+math.sin(b)*r*0.28),col,1,0.9*(1-age)*math.min(1,(limit-radius)/(limit*0.15)))
                             end
                         end
                     end
@@ -1266,7 +1278,8 @@ local function distantWeather(camera,cam,dt)
                 dx,dz=x-px,z-pz
                 local dy=y-py
                 local dist2=dx*dx+dy*dy+dz*dz
-                if dist2<range2 and inFront(dx,dy,dz) then
+                local radius2=Config.range2(x,z)
+                if radius2<range2 and inFront(dx,dy,dz) then
                     local pos,sc,visible
                     if fast then
                         sc,visible=screenXYZ(dx,dy,dz)
@@ -1282,8 +1295,9 @@ local function distantWeather(camera,cam,dt)
                         end
                         if f.nextCheck>0 and not f.blocked and elapsed-f.nextCheck<0.12 then
                             local dist=math.sqrt(dist2)
+                            local radius=math.sqrt(radius2)
                             local edge=r-math.max(math.abs(f.x-cx),math.abs(f.z-cz))
-                            local a=fade*math.min(1,edge/(0.09*r),(limit-dist)/(0.12*limit),(dist-start)/7)
+                            local a=fade*math.min(1,edge/(0.09*r),(limit-radius)/(0.12*limit),(radius-start)/7)
                             if a>0.04 then
                                 if rain then
                                     local b,ok
@@ -1396,7 +1410,7 @@ local function selectQuality(idx,name)
 end
 local function setSize(v) size = math.clamp(v,65,180)/100 end
 local function setDistance(v)
-    Config.MAX_RENDER_DISTANCE = math.clamp(v,10,400)
+    Config.MAX_RENDER_DISTANCE = math.clamp(v,10,1000)
 end
 local function setVisibility(v) visibility = math.clamp(v,20,100)/100 end
 local function setEnabled(v) Config.Enabled = v end
@@ -1490,7 +1504,7 @@ selectMode=bind("weather","Rain",selectMode,modes)
 selectDensity=bind("amount","Medium",selectDensity,levels)
 setSize=bind("size",110,setSize,nil,65,180)
 setVisibility=bind("visibility",85,setVisibility,nil,20,100)
-setDistance=bind("distance",240,setDistance,nil,10,400)
+setDistance=bind("distance",500,setDistance,nil,10,1000)
 selectQuality=bind("quality","Balanced",selectQuality,qualities)
 setWind=bind("wind",true,setWind)
 setLandings=bind("landings",true,setLandings)
@@ -1625,7 +1639,7 @@ local function drawMenu(tab)
     scene:Combo("wt_density","Amount",levels,comboIndex(levels,saved.amount),selectDensity)
     scene:SliderInt("wt_size_pct","Particle size (%)",65,180,saved.size,setSize)
     scene:SliderInt("wt_visibility_pct","Visibility (%)",20,100,saved.visibility,setVisibility)
-    scene:SliderInt("wt_distance","Render distance (studs)",10,400,saved.distance,setDistance)
+    scene:SliderInt("wt_distance","Render distance (studs)",10,1000,saved.distance,setDistance)
     scene:Combo("wt_quality","Quality",qualities,comboIndex(qualities,saved.quality),selectQuality)
     local types=tab:Section("Weather types","Left")
     for index,mode in ipairs(modes) do
@@ -1739,7 +1753,7 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
     end
     recycleBudget=math.max(2,math.ceil((quality=='Low' and 10 or 18)*math.min(1,clampedDt*60)))
     frameCenter = getPlayerPos(character) or camPos
-    if (frameCenter-camPos).Magnitude>55 then frameCenter=camPos end
+
 
     if Config.Mode~="Fireflies" then updateGust(clampedDt) end
 
