@@ -1564,7 +1564,7 @@ local function saveColorSetting(key,value)
     refreshPalette()
 end
 local colorCallbacks={}
-local colorVersions={}
+local colorVersions={lightning=0}
 local colorWidgets={}
 local resettingColor={}
 for _,mode in ipairs(modes) do
@@ -1636,34 +1636,45 @@ local function drawMenu(tab)
             chooseWeather(index,mode,v)
         end)
         colorWidgets[mode]=types:ColorPicker("wt_type_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
+        if mode=="Thunder" and Config.Mode=="Thunder" then
+            types:Combo("wt_lightning","Lightning color",lightningOptions,
+                comboIndex(lightningOptions,saved.lightning),function(index,label)
+                    local name=label or lightningOptions[index+1]
+                    for _,option in ipairs(lightningOptions) do
+                        if option==name then
+                            if saved.lightning==name then return end
+                            saveColorSetting("lightning",name)
+                            colorVersions.lightning=colorVersions.lightning+1
+                            rebuildMenu=true
+                            return
+                        end
+                    end
+                end)
+            local c=lightningColors[saved.lightning] or
+                (saved.lightning=="Custom" and fromHex(saved.lightningHex)) or corona
+            types:Toggle("wt_custom_lightning","Custom lightning",saved.lightning=="Custom",function(v)
+                if not v and saved.lightning=="Custom" then
+                    saveColorSetting("lightning","Original")
+                    colorVersions.lightning=colorVersions.lightning+1
+                    rebuildMenu=true
+                end
+            end)
+            types:ColorPicker("wt_lightning_picker_"..colorVersions.lightning,c.R,c.G,c.B,1,function(color)
+                if color and color.R and color.G and color.B then
+                    saveColorSetting("lightningHex",toHex(color))
+                    if saved.lightning~="Custom" then
+                        saveColorSetting("lightning","Custom")
+                        pcall(function() UI.SetValue("wt_lightning",4) end)
+                        pcall(function() UI.SetValue("wt_custom_lightning",true) end)
+                    end
+                end
+            end)
+        end
     end
     local effects = tab:Section("Effects","Right")
     effects:Toggle("wt_wind","Wind gusts",saved.wind,setWind)
     effects:Toggle("wt_land","Landing effects",saved.landings,setLandings)
     effects:Toggle("wt_tfe","Thunder screen flash",saved.flash,setFlash)
-    if Config.Mode=="Thunder" then
-        effects:Combo("wt_lightning","Lightning color",lightningOptions,
-            comboIndex(lightningOptions,saved.lightning),function(index,label)
-                local name=label or lightningOptions[index+1]
-                for _,option in ipairs(lightningOptions) do
-                    if option==name then saveColorSetting("lightning",name) return end
-                end
-            end)
-        if saved.lightning=="Custom" then
-            local c=fromHex(saved.lightningHex) or corona
-            effects:Toggle("wt_custom_lightning","Custom lightning",true,function(v)
-                if not v then
-                    saveColorSetting("lightning","Original")
-                    rebuildMenu=true
-                end
-            end)
-            effects:ColorPicker("wt_lightning_picker",c.R,c.G,c.B,1,function(color)
-                if color and color.R and color.G and color.B then
-                    saveColorSetting("lightningHex",toHex(color))
-                end
-            end)
-        end
-    end
     local reset=tab:Section("Colors","Right")
     reset:Button("Reset selected weather color",function() colorCallbacks[Config.Mode].reset() end)
 end
