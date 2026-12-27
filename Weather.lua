@@ -102,8 +102,10 @@ local activeLines   = 0
 local activeCircles = 0
 local activeTris    = 0
 
+local paletteMap = {}
 local lineStyle,circleStyle,triStyle={},{},{}
 local function paint(item,style,color,alpha)
+    color=paletteMap[color] or color
     if style.color~=color then
         item.Color=color
         style.color=color
@@ -709,7 +711,7 @@ end
 
 local function createDrop(i)
     local line = Drawing.new("Line")
-    line.Color        = COL_RAIN
+    line.Color        = paletteMap[COL_RAIN] or COL_RAIN
     local strength = randf(0.77,1)
     line.Transparency = opacity(strength)
     line.Thickness    = 1
@@ -1492,6 +1494,82 @@ selectQuality=bind("quality","Balanced",selectQuality,qualities)
 setWind=bind("wind",true,setWind)
 setLandings=bind("landings",true,setLandings)
 setFlash=bind("flash",false,setFlash)
+-- Each mode keeps its own color. Original palettes remain available for reset.
+local colorModes = {
+    Rain={COL_RAIN,COL_SPLASH},
+    Drizzle={COL_RAIN,COL_SPLASH},
+    Thunder={COL_RAIN,COL_SPLASH,corona,filament,COL_BOLT_CORE},
+    Snow={COL_SNOW_CORE,COL_SNOW_ARM,COL_SNOW_LAND},
+    Blizzard={COL_SNOW_CORE,COL_SNOW_ARM,COL_SNOW_LAND},
+    Blossoms={rose,blush,pollen},
+    Fireflies={gold,honey,lime,COL_FIREFLY_CORE}
+}
+-- The first entry may be white, so choose a useful accent as the reference.
+local colorBase = {Rain=COL_RAIN,Drizzle=COL_RAIN,Thunder=corona,
+    Snow=COL_SNOW_ARM,Blizzard=COL_SNOW_ARM,Blossoms=rose,Fireflies=gold}
+local function toHex(c)
+    return string.format("%02X%02X%02X",math.floor(c.R*255+0.5),
+        math.floor(c.G*255+0.5),math.floor(c.B*255+0.5))
+end
+local function fromHex(h)
+    if type(h)~="string" or not h:match("^%x%x%x%x%x%x$") then return nil end
+    return Color3.fromRGB(tonumber(h:sub(1,2),16),tonumber(h:sub(3,4),16),tonumber(h:sub(5,6),16))
+end
+local function shade(base,original,chosen)
+    local d=(original.R+original.G+original.B-base.R-base.G-base.B)/3
+    local function channel(v)
+        if d>0 then return v+(1-v)*math.min(0.85,d*1.6) end
+        return v*(1+math.max(-0.8,d*1.6))
+    end
+    return Color3.new(channel(chosen.R),channel(chosen.G),channel(chosen.B))
+end
+local function refreshPalette()
+    paletteMap={}
+    local mode=Config.Mode
+    local key="color"..mode
+    local chosen=fromHex(saved[key] or "")
+    if saved["custom"..mode] and chosen then
+        local base=colorBase[mode]
+        for _,original in ipairs(colorModes[mode]) do
+            paletteMap[original]=shade(base,original,chosen)
+        end
+    end
+    for _,drop in ipairs(drops) do
+        drop.Line.Color=paletteMap[COL_RAIN] or COL_RAIN
+    end
+end
+local function saveColorSetting(key,value)
+    if saved[key]==value then return end
+    saved[key]=value
+    saveDelay=0.4
+    refreshPalette()
+end
+local colorCallbacks={}
+local colorVersions={}
+for _,mode in ipairs(modes) do
+    local customKey,colorKey="custom"..mode,"color"..mode
+    fields[#fields+1]=customKey
+    fields[#fields+1]=colorKey
+    saved[customKey]=loaded[customKey]=="true"
+    local defaultHex=toHex(colorBase[mode])
+    saved[colorKey]=fromHex(loaded[colorKey]) and loaded[colorKey] or defaultHex
+    colorCallbacks[mode]={
+        toggle=function(v) saveColorSetting(customKey,v==true) end,
+        pick=function(c)
+            if c and c.R and c.G and c.B then
+                saveColorSetting(colorKey,toHex(c))
+                saveColorSetting(customKey,true)
+                pcall(function() UI.SetValue("wt_custom_"..mode.."_"..(colorVersions[mode] or 0),true) end)
+            end
+        end,
+        reset=function()
+            saveColorSetting(customKey,false)
+            saveColorSetting(colorKey,defaultHex)
+            colorVersions[mode]=(colorVersions[mode] or 0)+1
+        end
+    }
+end
+refreshPalette()
 local function comboIndex(list,name)
     for i,v in ipairs(list) do if v==name then return i-1 end end
     return 0
@@ -1501,7 +1579,7 @@ pcall(function() UI.RemoveTab("Weather") end)
 local function drawMenu(tab)
     local scene = tab:Section("Weather","Left")
     scene:Toggle("wt_en","Enabled",saved.enabled,setEnabled)
-    scene:Combo("wt_scene","Weather type",modes,comboIndex(modes,saved.weather),selectMode)
+    scene:Combo("wt_scene","Weather type",modes,comboIndex(modes,saved.weather),function(i,n) selectMode(i,n) refreshPalette() end)
     scene:Combo("wt_density","Amount",levels,comboIndex(levels,saved.amount),selectDensity)
     scene:SliderInt("wt_size_pct","Particle size (%)",65,180,saved.size,setSize)
     scene:SliderInt("wt_visibility_pct","Visibility (%)",20,100,saved.visibility,setVisibility)
@@ -1511,6 +1589,14 @@ local function drawMenu(tab)
     effects:Toggle("wt_wind","Wind gusts",saved.wind,setWind)
     effects:Toggle("wt_land","Landing effects",saved.landings,setLandings)
     effects:Toggle("wt_tfe","Thunder screen flash",saved.flash,setFlash)
+    local colors=tab:Section("Weather colors","Right")
+    local mode=Config.Mode
+    local cb=colorCallbacks[mode]
+    local c=fromHex(saved["color"..mode]) or colorBase[mode]
+    local version=colorVersions[mode] or 0
+    colors:Toggle("wt_custom_"..mode.."_"..version,"Custom "..mode.." color",saved["custom"..mode],cb.toggle)
+    colors:ColorPicker("wt_color_"..mode.."_"..version,c.R,c.G,c.B,1,cb.pick)
+    colors:Button("Reset "..mode.." color",cb.reset)
 end
 pcall(function() UI.AddTab("Weather",drawMenu) end)
 
