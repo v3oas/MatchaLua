@@ -75,6 +75,7 @@ local elapsed, hidden = 0, false
 local PI3 = math.pi / 3.0
 
 local drops = {}
+Config.spareRain = {}
 local s_flakes = {}
 local fireflies = {}
 local activeBolts = {}
@@ -192,6 +193,8 @@ _G.WeatherCleanup = function()
     for _, d in ipairs(drops) do
         if d.Line then pcall(function() d.Line:Remove() end) end
     end
+    for _, line in ipairs(Config.spareRain) do pcall(function() line:Remove() end) end
+    Config.spareRain = {}
     if flashSquare then pcall(function() flashSquare:Remove() end) end
     LinePool = {}
     CirclePool = {}
@@ -303,237 +306,393 @@ local function isOccluded(target, camera)
 end
 
 do
-    local head
+    -- The overlay can draw hundreds of times per second, while avatar pose
+    -- changes come from the game. Sample part properties at 144 Hz, then
+    -- reproject the cached boxes whenever the camera or local root moves.
     local parts, masks = {}, {}
-    local refreshAt, nextMask = 0, 0
+    local partCount, maskCount = 0, 0
+    local nextParts, nextPose = 0, 0
+    local rootX, rootY, rootZ, headX, headY, headZ
+    local sampleX, sampleY, sampleZ
     local cx, cy, cz, fx, fy, fz, rx, ry, rz, ux, uy, uz, halfW, halfH, scale
+    local basisCamera, basisValid
+    local unionLeft, unionTop, unionRight, unionBottom, unionNear
+    local localTransparencySupported
     local min, max, abs, sqrt = math.min, math.max, math.abs, math.sqrt
+    local huge = math.huge
+    local corners, points, pointPool, hullScratch = {}, {}, {}, {}
+    local pointCount = 0
+    local cornerEdges = {1, 2, 4}
+
+    local function pointLess(a, b)
+        return a[1] < b[1] or (a[1] == b[1] and a[2] < b[2])
+    end
     local function cross(a, b, p)
-        return (b[1] - a[1]) * (p[2] - a[2]) - (b[2] - a[2]) * (p[1] - a[1])
+        return (b[1]-a[1])*(p[2]-a[2])-(b[2]-a[2])*(p[1]-a[1])
+    end
+    local function addPoint(x, y, d)
+        pointCount = pointCount + 1
+        local p = pointPool[pointCount]
+        if not p then p = {}; pointPool[pointCount] = p end
+        local k = scale / d
+        p[1], p[2] = halfW + x*k, halfH - y*k
+        points[pointCount] = p
     end
 
-    local function hull(points)
-        table.sort(points, function(a, b)
-            return a[1] < b[1] or (a[1] == b[1] and a[2] < b[2])
-        end)
-        local h = {}
-        for _, p in ipairs(points) do
-            while #h >= 2 and cross(h[#h - 1], h[#h], p) <= 0 do h[#h] = nil end
-            h[#h + 1] = p
-        end
-        local lower = #h
-        for i = #points - 1, 1, -1 do
-            local p = points[i]
-            while #h > lower and cross(h[#h - 1], h[#h], p) <= 0 do h[#h] = nil end
-            h[#h + 1] = p
-        end
-        h[#h] = nil
-        return h
-    end
-
-    local function cameraBasis(camera)
-        local cf, view = camera.CFrame, camera.ViewportSize
-        local look = cf.LookVector
+    local function cameraBasis(camera, cf, look)
+        local view = Config.frameViewport or camera.ViewportSize
         if not view or view.X <= 0 or view.Y <= 0 or not look then return false end
-        cx, cy, cz = frameCamera.X, frameCamera.Y, frameCamera.Z
-        fx, fy, fz = look.X, look.Y, look.Z
+        local lx, ly, lz = look.X, look.Y, look.Z
+        local arx, ary, arz, aux, auy, auz
         local ok, right, up = pcall(function() return cf.RightVector, cf.UpVector end)
         if ok and right and up then
-            rx, ry, rz = right.X, right.Y, right.Z
-            ux, uy, uz = up.X, up.Y, up.Z
+            arx, ary, arz = right.X, right.Y, right.Z
+            aux, auy, auz = up.X, up.Y, up.Z
         else
-            local horizontal = sqrt(fx * fx + fz * fz)
+            local horizontal = sqrt(lx*lx + lz*lz)
             if horizontal < 0.001 then return false end
-            rx, ry, rz = -fz / horizontal, 0, fx / horizontal
-            ux, uy, uz = ry * fz - rz * fy, rz * fx - rx * fz, rx * fy - ry * fx
+            arx, ary, arz = -lz/horizontal, 0, lx/horizontal
+            aux, auy, auz = ary*lz-arz*ly, arz*lx-arx*lz, arx*ly-ary*lx
         end
-        local degrees = camera.FieldOfView
+        local degrees = Config.frameFov or camera.FieldOfView
         if type(degrees) ~= "number" or degrees <= 0 or degrees >= 175 then return false end
-        halfW, halfH = view.X * 0.5, view.Y * 0.5
-        scale = halfH / math.tan(math.rad(degrees) * 0.5)
-        return true
+        local hw, hh = view.X*0.5, view.Y*0.5
+        local k = hh / math.tan(math.rad(degrees)*0.5)
+        local changed = not basisValid or basisCamera ~= camera or
+            fx ~= lx or fy ~= ly or fz ~= lz or
+            rx ~= arx or ry ~= ary or rz ~= arz or ux ~= aux or uy ~= auy or uz ~= auz or
+            halfW ~= hw or halfH ~= hh or scale ~= k
+        basisCamera, basisValid = camera, true
+        fx, fy, fz, rx, ry, rz, ux, uy, uz = lx, ly, lz, arx, ary, arz, aux, auy, auz
+        halfW, halfH, scale = hw, hh, k
+        return true, changed
     end
 
     function Config.depthDelta(x, y, z)
-        if fx then return x * fx + y * fy + z * fz end
-        return nil
+        if basisValid then return x*fx + y*fy + z*fz end
     end
 
     function Config.depthAt(p)
-        return Config.depthDelta(p.X - frameCamera.X, p.Y - frameCamera.Y, p.Z - frameCamera.Z)
+        return Config.depthDelta(p.X-frameCamera.X, p.Y-frameCamera.Y, p.Z-frameCamera.Z)
     end
 
-    local function makeMask(part)
-        if part.Transparency >= 0.98 then return end
-        local ok, modifier = pcall(function() return part.LocalTransparencyModifier end)
-        if ok and type(modifier) == "number" and modifier >= 0.98 then return end
+    local function scan(character)
+        local ok, all = pcall(function() return character:GetDescendants() end)
+        if not ok or type(all) ~= "table" then return end
+        local n = 0
+        for _, part in ipairs(all) do
+            if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                n = n + 1
+                local e = parts[n]
+                if not e then e = {pose={}, mask={edges={}}}; parts[n] = e end
+                e.part = part
+                if n >= 64 then break end
+            end
+        end
+        for i=n+1,partCount do parts[i].part=nil; parts[i].visible=false end
+        partCount = n
+    end
+
+    local function capture(e, x, y, z)
+        local part = e.part
+        if part.Transparency >= 0.98 then return false end
+        if localTransparencySupported ~= false then
+            local ok, modifier = pcall(function() return part.LocalTransparencyModifier end)
+            localTransparencySupported = ok and type(modifier) == "number"
+            if localTransparencySupported and modifier >= 0.98 then return false end
+        end
         local pos, size = part.Position, part.Size
-        if not pos or not size then return end
-        local good, pivot = pcall(function() return part:GetPivot() end)
-        local a, b, c = nil, nil, nil
-        if good and pivot then
-            local axes, right, up, look = pcall(function()
-                return pivot.RightVector, pivot.UpVector, pivot.LookVector
-            end)
+        if not pos or not size then return false end
+        local ok, pivot = pcall(function() return part:GetPivot() end)
+        local a, b, c
+        if ok and pivot then
+            local axes, right, up, look = pcall(function() return pivot.RightVector, pivot.UpVector, pivot.LookVector end)
             if axes then a, b, c = right, up, look end
         end
-        local ax, ay, az = size.X * 0.5, size.Y * 0.5, size.Z * 0.5
-        if not (a and b and c) then
-            -- Enclose the part's sphere if its orientation isn't available.
-            local radius = sqrt(ax*ax + ay*ay + az*az)
-            ax, ay, az = radius, radius, radius
+        local ax, ay, az = size.X*0.5, size.Y*0.5, size.Z*0.5
+        local axx, axy, axz, bxx, bxy, bxz, cxx, cxy, cxz
+        if a and b and c then
+            axx, axy, axz = a.X*ax, a.Y*ax, a.Z*ax
+            bxx, bxy, bxz = b.X*ay, b.Y*ay, b.Z*ay
+            cxx, cxy, cxz = c.X*az, c.Y*az, c.Z*az
+        else
+            local radius = sqrt(ax*ax+ay*ay+az*az)
+            axx, axy, axz, bxx, bxy, bxz, cxx, cxy, cxz = radius,0,0,0,radius,0,0,0,radius
         end
-        local corners = {}
-        local near, far = math.huge, -math.huge
-        for i = 0, 7 do
-            local x = (i % 2 == 0 and -ax or ax)
-            local y = (math.floor(i / 2) % 2 == 0 and -ay or ay)
-            local z = (i < 4 and -az or az)
-            local dx, dy, dz
-            if a and b and c then
-                dx = pos.X - cx + a.X * x + b.X * y + c.X * z
-                dy = pos.Y - cy + a.Y * x + b.Y * y + c.Y * z
-                dz = pos.Z - cz + a.Z * x + b.Z * y + c.Z * z
-            else
-                dx, dy, dz = pos.X - cx + x, pos.Y - cy + y, pos.Z - cz + z
-            end
-            local depth = dx * fx + dy * fy + dz * fz
-            near, far = min(near, depth), max(far, depth)
-            corners[i + 1] = {dx * rx + dy * ry + dz * rz, dx * ux + dy * uy + dz * uz, depth}
+        local px, py, pz = pos.X-x, pos.Y-y, pos.Z-z
+        if e.visible and e.px==px and e.py==py and e.pz==pz and
+            e.axx==axx and e.axy==axy and e.axz==axz and e.bxx==bxx and e.bxy==bxy and e.bxz==bxz and
+            e.cxx==cxx and e.cxy==cxy and e.cxz==cxz then return true, false end
+        e.px,e.py,e.pz = px,py,pz
+        e.axx,e.axy,e.axz,e.bxx,e.bxy,e.bxz,e.cxx,e.cxy,e.cxz = axx,axy,axz,bxx,bxy,bxz,cxx,cxy,cxz
+        local pose = e.pose
+        for i=0,7 do
+            local aSign = i%2==0 and -1 or 1
+            local bSign = math.floor(i/2)%2==0 and -1 or 1
+            local cSign = i<4 and -1 or 1
+            local k = i*3+1
+            pose[k]   = px+aSign*axx+bSign*bxx+cSign*cxx
+            pose[k+1] = py+aSign*axy+bSign*bxy+cSign*cxy
+            pose[k+2] = pz+aSign*axz+bSign*bxz+cSign*cxz
+        end
+        return true, true
+    end
+
+    local function sample(character, x, y, z)
+        local changed = false
+        local ok, head = pcall(function() return character:FindFirstChild("Head") end)
+        if ok and head then
+            local good, pos = pcall(function() return head.Position end)
+            if good and pos then headX,headY,headZ = pos.X-x,pos.Y-y,pos.Z-z
+            else headX = nil end
+        else headX = nil end
+        for i=1,partCount do
+            local e = parts[i]
+            local prev = e.visible
+            local ok, visible, moved = pcall(capture,e,x,y,z)
+            e.visible = ok and visible
+            if not not prev ~= not not e.visible or moved then changed = true end
+        end
+        return changed
+    end
+
+    local function projectBox(e,x,y,z)
+        local pose = e.pose
+        local near, far = huge, -huge
+        pointCount = 0
+        for i=1,24,3 do
+            local dx,dy,dz = x+pose[i],y+pose[i+1],z+pose[i+2]
+            local d = dx*fx+dy*fy+dz*fz
+            near,far = min(near,d),max(far,d)
+            local a,b = dx*rx+dy*ry+dz*rz, dx*ux+dy*uy+dz*uz
+            corners[i],corners[i+1],corners[i+2] = a,b,d
+            if d >= 0.06 then addPoint(a,b,d) end
         end
         if far <= 0.06 then return end
-        local points = {}
-        local function add(x, y, d)
-            local k = scale / d
-            points[#points + 1] = {halfW + x * k, halfH - y * k}
-        end
-        for n, p in ipairs(corners) do
-            if p[3] >= 0.06 then add(p[1], p[2], p[3]) end
-            for _, step in ipairs({1, 2, 4}) do
-                if math.floor((n - 1) / step) % 2 == 0 then
-                    local q = corners[n + step]
-                    if (p[3] >= 0.06) ~= (q[3] >= 0.06) then
-                        local t = (0.06 - p[3]) / (q[3] - p[3])
-                        add(p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t, 0.06)
+
+        -- Only boxes that actually straddle the near plane require edge clipping.
+        if near < 0.06 then
+            for i=0,7 do
+                local n=i*3+1
+                local d=corners[n+2]
+                for _,step in ipairs(cornerEdges) do
+                    if math.floor(i/step)%2==0 then
+                        local j=(i+step)*3+1
+                        local q=corners[j+2]
+                        if (d>=0.06)~=(q>=0.06) then
+                            local t=(0.06-d)/(q-d)
+                            addPoint(corners[n]+(corners[j]-corners[n])*t,
+                                corners[n+1]+(corners[j+1]-corners[n+1])*t,0.06)
+                        end
                     end
                 end
             end
         end
-        if #points < 3 then return end
-        local polygon = hull(points)
-        if #polygon < 3 then return end
-        local left, top, right, bottom = math.huge, math.huge, -math.huge, -math.huge
-        local edges = {}
-        for i, p in ipairs(polygon) do
-            left, top, right, bottom = min(left,p[1]), min(top,p[2]), max(right,p[1]), max(bottom,p[2])
-            local q = polygon[i % #polygon + 1]
-            local ex, ey = q[1] - p[1], q[2] - p[2]
-            local len = sqrt(ex * ex + ey * ey)
-            if len > 0 then
-                local nx, ny = -ey / len, ex / len
-                edges[#edges + 1] = {nx, ny, -nx * p[1] - ny * p[2]}
+        if pointCount<3 then return end
+        for i=#points,pointCount+1,-1 do points[i]=nil end
+
+        local left,top,right,bottom=huge,huge,-huge,-huge
+        for i=1,pointCount do
+            local p=points[i]
+            left,top,right,bottom=min(left,p[1]),min(top,p[2]),max(right,p[1]),max(bottom,p[2])
+        end
+        if right<0 or left>halfW*2 or bottom<0 or top>halfH*2 then return end
+        table.sort(points,pointLess)
+        local n=0
+        for i=1,pointCount do
+            local p=points[i]
+            while n>=2 and cross(hullScratch[n-1],hullScratch[n],p)<=0 do n=n-1 end
+            n=n+1;hullScratch[n]=p
+        end
+        local lower=n
+        for i=pointCount-1,1,-1 do
+            local p=points[i]
+            while n>lower and cross(hullScratch[n-1],hullScratch[n],p)<=0 do n=n-1 end
+            n=n+1;hullScratch[n]=p
+        end
+        n=n-1
+        if n<3 then return end
+        local m=e.mask
+        local edges=m.edges
+        local k=0
+        for i=1,n do
+            local p,q=hullScratch[i],hullScratch[i%n+1]
+            local ex,ey=q[1]-p[1],q[2]-p[2]
+            local len=sqrt(ex*ex+ey*ey)
+            if len>0 then
+                local nx,ny=-ey/len,ex/len
+                edges[k+1],edges[k+2],edges[k+3]=nx,ny,-nx*p[1]-ny*p[2]
+                k=k+3
             end
         end
-        if right < 0 or left > halfW * 2 or bottom < 0 or top > halfH * 2 then return end
-        return {left=left,top=top,right=right,bottom=bottom,near=max(0.06,near),edges=edges,point=polygon[1]}
+        m.count=k
+        m.left,m.top,m.right,m.bottom,m.near=left,top,right,bottom,max(0.06,near)
+        m.pointX,m.pointY=hullScratch[1][1],hullScratch[1][2]
+        return m
     end
 
-    function Config.updateAvatarOcclusion(character, camera)
-        Config.drawDepth = nil
-        nextMask = 0
-        if character ~= lastCharacter then
-            lastCharacter = character
-            groundParams.FilterDescendantsInstances = character and {character} or {}
-            -- Own-avatar depth is handled every frame by the screen mask.
-            -- Leave cached rays for scene occlusion; don't cache the moving body.
-            occlusionParams.FilterDescendantsInstances = character and {character} or {}
-            parts, refreshAt, head = {}, 0, nil
-        end
-        if character and elapsed >= refreshAt then
-            head = character:FindFirstChild("Head")
-            local ok, all = pcall(function() return character:GetDescendants() end)
-            if ok and type(all) == "table" then
-                local fresh = {}
-                for _, part in ipairs(all) do
-                    if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
-                        fresh[#fresh + 1] = part
-                        if #fresh >= 64 then break end
-                    end
+    local function rebuild(x,y,z)
+        maskCount=0
+        unionLeft,unionTop,unionRight,unionBottom,unionNear=huge,huge,-huge,-huge,huge
+        for i=1,partCount do
+            local e=parts[i]
+            if e.visible then
+                local m=projectBox(e,x,y,z)
+                if m then
+                    maskCount=maskCount+1;masks[maskCount]=m
+                    unionLeft,unionTop=min(unionLeft,m.left),min(unionTop,m.top)
+                    unionRight,unionBottom=max(unionRight,m.right),max(unionBottom,m.bottom)
+                    unionNear=min(unionNear,m.near)
                 end
-                parts = fresh
             end
-            refreshAt = elapsed + 0.35
         end
-        local firstPerson = false
-        if head then
-            local ok, pos = pcall(function() return head.Position end)
-            if ok and pos then firstPerson = (pos - frameCamera).Magnitude < 0.75 end
-        end
-        local basisOk = cameraBasis(camera)
-        if not firstPerson and character and basisOk then
-            for _, part in ipairs(parts) do
-                local ok, m = pcall(makeMask, part)
-                if ok and m then nextMask = nextMask + 1; masks[nextMask] = m end
-            end
-        elseif not basisOk then
-            fx = nil
-        end
-        for i = #masks, nextMask + 1, -1 do masks[i] = nil end
     end
 
-    local function interval(m, x1, y1, x2, y2, pad)
-        if max(x1,x2) + pad < m.left or min(x1,x2) - pad > m.right or
-           max(y1,y2) + pad < m.top or min(y1,y2) - pad > m.bottom then return end
-        local lo, hi = 0, 1
-        local dx, dy = x2 - x1, y2 - y1
-        for _, e in ipairs(m.edges) do
-            local origin = e[1] * x1 + e[2] * y1 + e[3] + pad
-            local direction = e[1] * dx + e[2] * dy
-            if abs(direction) < 0.000001 then
-                if origin < 0 then return end
-            elseif direction > 0 then lo = max(lo, -origin / direction)
-            else hi = min(hi, -origin / direction) end
-            if lo > hi then return end
-        end
-        return lo, hi
+    local function disjoint(left,top,right,bottom,m,pad)
+        return right+pad<m.left or left-pad>m.right or bottom+pad<m.top or top-pad>m.bottom
     end
 
-    function Config.maskLine(a, b, width, d1, d2)
-        d1 = d1 or Config.drawDepth
-        d2 = d2 or d1
-        if not d1 or d1 <= 0 or d2 <= 0 or nextMask == 0 then return false end
-        local pad = max(1, width * 0.5 + 0.8)
-        for _, m in ipairs(masks) do
-            if max(d1,d2) > m.near + 0.06 then
-                local lo, hi = interval(m,a.X,a.Y,b.X,b.Y,pad)
+    local function outsideUnion(left,top,right,bottom,pad,depth)
+        return maskCount==0 or depth<=unionNear+0.06 or
+            right+pad<unionLeft or left-pad>unionRight or bottom+pad<unionTop or top-pad>unionBottom
+    end
+
+    local wasFirstPerson=false
+    function Config.updateAvatarOcclusion(character,camera,cf,look)
+        Config.drawDepth=nil
+        local dirty=false
+        if character~=lastCharacter then
+            lastCharacter=character
+            groundParams.FilterDescendantsInstances=character and {character} or {}
+            occlusionParams.FilterDescendantsInstances=character and {character} or {}
+            nextParts,nextPose=0,0
+            sampleX=nil
+            partCount,maskCount=0,0
+            headX=nil
+            wasFirstPerson=false
+            dirty=true
+        end
+        local x,y,z=frameCenter.X,frameCenter.Y,frameCenter.Z
+        local sampleDue=elapsed+0.000001>=nextPose
+        if sampleX then
+            local dx,dy,dz=x-sampleX,y-sampleY,z-sampleZ
+            if dx*dx+dy*dy+dz*dz>0.45*0.45 then sampleDue=true end
+        end
+        if character and elapsed+0.000001>=nextParts then
+            scan(character)
+            nextParts=elapsed+0.35
+            sampleDue=true
+            dirty=true
+        end
+        if character and sampleDue then
+            if sample(character,x,y,z) then dirty=true end
+            sampleX,sampleY,sampleZ=x,y,z
+            if nextPose>elapsed or nextPose==0 then nextPose=elapsed+1/144
+            else nextPose=nextPose+max(1,math.floor((elapsed-nextPose)*144)+1)/144 end
+        elseif not character and sampleDue then
+            nextPose=elapsed+1/144
+        end
+
+        cf=cf or camera.CFrame
+        look=look or cf.LookVector
+        local camX,camY,camZ=frameCamera.X,frameCamera.Y,frameCamera.Z
+        if sampleDue or not basisValid or camera~=basisCamera or not look or
+            look.X~=fx or look.Y~=fy or look.Z~=fz then
+            local ok, changed=cameraBasis(camera,cf,look)
+            basisValid=ok
+            if changed then dirty=true end
+        end
+        if rootX~=x or rootY~=y or rootZ~=z or cx~=camX or cy~=camY or cz~=camZ then dirty=true end
+        rootX,rootY,rootZ,cx,cy,cz=x,y,z,camX,camY,camZ
+        local firstPerson=false
+        if headX then
+            local dx,dy,dz=x+headX-cx,y+headY-cy,z+headZ-cz
+            firstPerson=dx*dx+dy*dy+dz*dz<0.75*0.75
+        end
+        if firstPerson~=wasFirstPerson then dirty=true end
+        wasFirstPerson=firstPerson
+        if firstPerson or not character or not basisValid then
+            maskCount=0
+        elseif dirty then
+            rebuild(x-cx,y-cy,z-cz)
+        end
+    end
+
+    local function interval(m,x1,y1,x2,y2,pad)
+        local lo,hi=0,1
+        local dx,dy=x2-x1,y2-y1
+        local e=m.edges
+        for i=1,m.count,3 do
+            local origin=e[i]*x1+e[i+1]*y1+e[i+2]+pad
+            local direction=e[i]*dx+e[i+1]*dy
+            if abs(direction)<0.000001 then
+                if origin<0 then return end
+            elseif direction>0 then lo=max(lo,-origin/direction)
+            else hi=min(hi,-origin/direction) end
+            if lo>hi then return end
+        end
+        return lo,hi
+    end
+
+    function Config.maskLine(a,b,width,d1,d2)
+        d1=d1 or Config.drawDepth
+        d2=d2 or d1
+        if maskCount==0 or not d1 or d1<=0 or d2<=0 then return false end
+        local x1,y1,x2,y2=a.X,a.Y,b.X,b.Y
+        -- A small shared padding covers the silhouette between pose samples.
+        local pad=max(1,width*0.5+1.5)
+        local left,top,right,bottom=min(x1,x2),min(y1,y2),max(x1,x2),max(y1,y2)
+        local depth=max(d1,d2)
+        if outsideUnion(left,top,right,bottom,pad,depth) then return false end
+        local inv1,inv2=1/d1,1/d2
+        for i=1,maskCount do
+            local m=masks[i]
+            if depth>m.near+0.06 and not disjoint(left,top,right,bottom,m,pad) then
+                local lo,hi=interval(m,x1,y1,x2,y2,pad)
                 if lo then
-                    local nearInv = min((1-lo)/d1 + lo/d2, (1-hi)/d1 + hi/d2)
-                    if nearInv > 0 and 1/nearInv > m.near + 0.06 then return true end
+                    local nearInv=min((1-lo)*inv1+lo*inv2,(1-hi)*inv1+hi*inv2)
+                    if nearInv>0 and 1/nearInv>m.near+0.06 then return true end
                 end
             end
         end
         return false
     end
 
-    function Config.maskCircle(p, radius)
-        local d = Config.drawDepth
-        if not d or d <= 0 or nextMask == 0 then return false end
-        for _, m in ipairs(masks) do
-            if d > m.near + 0.06 and interval(m,p.X,p.Y,p.X,p.Y,radius+0.8) then return true end
+    function Config.maskCircle(p,radius)
+        local d=Config.drawDepth
+        if maskCount==0 or not d or d<=0 then return false end
+        local x,y=p.X,p.Y
+        local pad=radius+1.5
+        if outsideUnion(x,y,x,y,pad,d) then return false end
+        for i=1,maskCount do
+            local m=masks[i]
+            if d>m.near+0.06 and not disjoint(x,y,x,y,m,pad) then
+                local inside=true
+                local e=m.edges
+                for j=1,m.count,3 do
+                    if e[j]*x+e[j+1]*y+e[j+2]+pad<0 then inside=false;break end
+                end
+                if inside then return true end
+            end
         end
         return false
     end
 
-    function Config.maskTriangle(a, b, c)
-        local d = Config.drawDepth
-        if not d or d <= 0 or nextMask == 0 then return false end
-        for _, m in ipairs(masks) do
-            if d > m.near + 0.06 then
-                if interval(m,a.X,a.Y,b.X,b.Y,0.8) or interval(m,b.X,b.Y,c.X,c.Y,0.8) or interval(m,c.X,c.Y,a.X,a.Y,0.8) then return true end
-                local x,y=m.point[1],m.point[2]
-                local u=(b.X-a.X)*(y-a.Y)-(b.Y-a.Y)*(x-a.X)
-                local v=(c.X-b.X)*(y-b.Y)-(c.Y-b.Y)*(x-b.X)
-                local w=(a.X-c.X)*(y-c.Y)-(a.Y-c.Y)*(x-c.X)
+    function Config.maskTriangle(a,b,c)
+        local d=Config.drawDepth
+        if maskCount==0 or not d or d<=0 then return false end
+        local ax,ay,bx,by,tx,ty=a.X,a.Y,b.X,b.Y,c.X,c.Y
+        local left,top,right,bottom=min(ax,bx,tx),min(ay,by,ty),max(ax,bx,tx),max(ay,by,ty)
+        local pad=1.5
+        if outsideUnion(left,top,right,bottom,pad,d) then return false end
+        for i=1,maskCount do
+            local m=masks[i]
+            if d>m.near+0.06 and not disjoint(left,top,right,bottom,m,pad) then
+                if interval(m,ax,ay,bx,by,pad) or interval(m,bx,by,tx,ty,pad) or interval(m,tx,ty,ax,ay,pad) then return true end
+                local x,y=m.pointX,m.pointY
+                local u=(bx-ax)*(y-ay)-(by-ay)*(x-ax)
+                local v=(tx-bx)*(y-by)-(ty-by)*(x-bx)
+                local w=(ax-tx)*(y-ty)-(ay-ty)*(x-tx)
                 if (u>=0 and v>=0 and w>=0) or (u<=0 and v<=0 and w<=0) then return true end
             end
         end
@@ -553,7 +712,13 @@ local function stroke(a, b, color, width, alpha, d1, d2)
     if Config.maskLine(a, b, width, d1, d2) then return end
     local l = getLine()
     local st = lineStyle[activeLines]
-    l.From, l.To = a, b
+    local ax, ay, bx, by = a.X, a.Y, b.X, b.Y
+    if st.ax ~= ax or st.ay ~= ay then
+        l.From, st.ax, st.ay = a, ax, ay
+    end
+    if st.bx ~= bx or st.by ~= by then
+        l.To, st.bx, st.by = b, bx, by
+    end
     if st.width ~= width then l.Thickness = width; st.width = width end
     paint(l, st, color, alpha)
 end
@@ -563,7 +728,10 @@ local function dot(pos, r, color, alpha)
     local c = getCircle()
     local st = circleStyle[activeCircles]
     local radius = math.max(0.7, math.floor(r * 16 + 0.5) / 16)
-    c.Position = pos
+    local x, y = pos.X, pos.Y
+    if st.x ~= x or st.y ~= y then
+        c.Position, st.x, st.y = pos, x, y
+    end
     if st.radius ~= radius then c.Radius = radius; st.radius = radius end
     paint(c, st, color, alpha)
 end
@@ -729,24 +897,27 @@ end
 
 local forwardX, forwardZ, viewX, viewY, viewZ
 
-local tanX, tanY, fovAt, fovCamera = nil, nil, 0, nil
+local tanX, tanY, fovCamera
 local function readFov(camera) return camera.FieldOfView end
 local function updateBounds(camera)
-    if elapsed < fovAt and camera == fovCamera then return end
-    fovCamera, fovAt = camera, elapsed + 0.2
-    local ok, degrees = pcall(readFov, camera)
-    local view = camera.ViewportSize
-    tanX = nil
-    if ok and type(degrees) == "number" and degrees > 0 and degrees < 175 and view and view.Y > 0 then
-        tanY = math.tan(math.rad(degrees) * 0.5) * 1.09
-        tanX = tanY * view.X / view.Y
+    local degrees, view = Config.frameFov, Config.frameViewport
+    if not view or view.X <= 0 or view.Y <= 0 or type(degrees) ~= "number" or degrees <= 0 or degrees >= 175 then
+        tanX, tanY = nil, nil
+        return
     end
+    if tanX and camera == fovCamera and Config.boundsFov == degrees and Config.boundsW == view.X and Config.boundsH == view.Y then
+        return
+    end
+    fovCamera = camera
+    Config.boundsFov, Config.boundsW, Config.boundsH = degrees, view.X, view.Y
+    tanY = math.tan(math.rad(degrees) * 0.5) * 1.09
+    tanX = tanY * view.X / view.Y
 end
 local fast, px, py, pz, hx, hy, focus, upX, upY, upZ
 local function prepareProjection(cam)
     fast = false
     if not tanX or not forwardX then return end
-    local view = cam.ViewportSize
+    local view = Config.frameViewport
     if not view or view.Y <= 0 or view.X <= 0 then return end
     px, py, pz = frameCamera.X, frameCamera.Y, frameCamera.Z
     hx, hy = view.X * 0.5, view.Y * 0.5
@@ -976,7 +1147,7 @@ local function spawnPosition(drop, seed)
 end
 
 local function createDrop(i)
-    local line = Drawing.new("Line")
+    local line = table.remove(Config.spareRain) or Drawing.new("Line")
     line.Color = paletteMap[COL_RAIN] or COL_RAIN
     local strength = randf(0.77, 1)
     line.Transparency = opacity(strength)
@@ -1638,7 +1809,8 @@ local function clearDrops()
     for _, d in ipairs(drops) do
         if d.Line then pcall(function() d.Line:Remove() end) end
     end
-    drops = {}
+    for _, line in ipairs(Config.spareRain) do pcall(function() line:Remove() end) end
+    drops, Config.spareRain = {}, {}
 end
 
 local function clearFlakes()
@@ -1658,8 +1830,14 @@ ensureDropsCount = function(target)
         end
     elseif cur > target then
         for i = cur, target + 1, -1 do
-            if drops[i] and drops[i].Line then
-                pcall(function() drops[i].Line:Remove() end)
+            local d = drops[i]
+            if d and d.Line then
+                if #Config.spareRain < 64 then
+                    if d.Showing then d.Line.Visible = false end
+                    Config.spareRain[#Config.spareRain + 1] = d.Line
+                else
+                    pcall(function() d.Line:Remove() end)
+                end
             end
             drops[i] = nil
         end
@@ -2263,6 +2441,37 @@ local function setDistance(v)
 end
 local function setVisibility(v) visibility = math.clamp(v, 20, 100) / 100 end
 local function setEnabled(v) Config.Enabled = v end
+Config.weatherRates = { "60", "90", "120", "144", "165", "240", "Unlimited" }
+do
+    -- Weather drawing objects persist between updates; the overlay stays uncapped.
+    local hz, phase, pending, started = 0, 0, 0, false
+    function Config.setWeatherRate(_, name)
+        hz = tonumber(name) or 0
+        phase, started = 0, false
+    end
+    function Config.resetWeatherClock()
+        phase, pending, started = 0, 0, false
+    end
+    function Config.nextWeatherStep(dt, force)
+        dt = dt or 0.016
+        if dt <= 0 then return end
+        dt = math.min(dt, 0.1)
+        pending = math.min(0.1, pending + dt)
+        if started and not force and hz > 0 then
+            local interval = 1 / hz
+            phase = phase + dt
+            if phase + 0.000000001 < interval then return end
+            -- Retain fractional timing credit, but never redraw in a burst.
+            phase = math.max(0, phase - math.floor((phase + 0.000000001) / interval) * interval)
+        else
+            phase = 0
+        end
+        started = true
+        local step = pending
+        pending = 0
+        return step
+    end
+end
 local function setWind(v)
     Config.GUST_ENABLED = v
     gustNextTimer, gustElapsed, gustIntensity = 0, 0, 0
@@ -2363,6 +2572,7 @@ setSize = bind("size", 110, setSize, nil, 65, 180)
 setVisibility = bind("visibility", 85, setVisibility, nil, 20, 100)
 setDistance = bind("distance", 500, setDistance, nil, 10, 1000)
 selectQuality = bind("quality", "Balanced", selectQuality, qualities)
+Config.setWeatherRate = bind("weatherHz", "Unlimited", Config.setWeatherRate, Config.weatherRates)
 setWind = bind("wind", false, setWind)
 setLandings = bind("landings", true, setLandings)
 setFlash = bind("flash", false, setFlash)
@@ -2665,6 +2875,7 @@ local function drawMenu(tab)
     scene:SliderInt("wt_visibility_pct", "Visibility (%)", 20, 100, saved.visibility, setVisibility)
     scene:SliderInt("wt_distance", "Render distance (studs)", 10, 1000, saved.distance, setDistance)
     scene:Combo("wt_quality", "Quality", qualities, comboIndex(qualities, saved.quality), selectQuality)
+    scene:Combo("wt_hz", "Weather updates (Hz)", Config.weatherRates, comboIndex(Config.weatherRates, saved.weatherHz), Config.setWeatherRate)
     scene:Toggle("wt_land", "Landing effects", saved.landings, setLandings)
     local reset
     if Config.Mode ~= "None" then
@@ -2715,14 +2926,30 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
         saveDelay = saveDelay - (dt or 0.016)
         if saveDelay <= 0 then flushSettings() end
     end
-    if not Config.Enabled and hidden then return end
-    local camera = Workspace.CurrentCamera
+    if not Config.Enabled and hidden then
+        Config.resetWeatherClock()
+        return
+    end
+    local idle = Config.Mode == "None" and not Config.stars and not Config.layerActive and not Config.GUST_ENABLED
+    local idleChanged = Config.weatherIdle ~= idle
+    if Config.Enabled and idle and not idleChanged then
+        Config.resetWeatherClock()
+        return
+    end
+
+    local clampedDt
+    if Config.Enabled then
+        clampedDt = Config.nextWeatherStep(dt, hidden or idleChanged)
+        if not clampedDt and not idle then return end
+    end
+    Config.weatherIdle = idle
+    local camera = Config.Enabled and Workspace.CurrentCamera
     if not Config.Enabled or not camera then
+        Config.resetWeatherClock()
         if hidden then return end
         hidden = true
     else
         hidden = false
-        if dt and dt <= 0 then return end
     end
 
     local prevLines = activeLines
@@ -2743,15 +2970,17 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
         return
     end
 
-    if Config.Mode == "None" and not Config.stars and not Config.layerActive and not Config.GUST_ENABLED then
+    if idle then
+        Config.resetWeatherClock()
         if flashSquare then flashSquare.Visible = false end
         flashAge = -1
         hideUnused(prevLines, prevCircles, prevTris)
         return
     end
     local cf = camera.CFrame
+    local fovOK, fov = pcall(readFov, camera)
+    Config.frameCF, Config.frameViewport, Config.frameFov = cf, camera.ViewportSize, fovOK and fov or nil
     local camPos = cf.Position
-    local clampedDt = math.min(dt or 0.016, 0.1)
     elapsed = elapsed + clampedDt
     frameCamera = camPos
     local look = cf.LookVector
@@ -2768,7 +2997,7 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
     local character = player.Character
     recycleBudget = math.max(2, math.ceil((quality == 'Low' and 10 or 18) * math.min(1, clampedDt * 60)))
     frameCenter = getPlayerPos(character) or camPos
-    Config.updateAvatarOcclusion(character, camera)
+    Config.updateAvatarOcclusion(character, camera, cf, look)
 
     if Config.GUST_ENABLED or Config.Leaves or Config.Trails or (Config.Mode ~= "Fireflies" and Config.Mode ~= "None") then
         updateGust(clampedDt)
@@ -2781,7 +3010,7 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
     end
 
     if Config.layerActive or gustActive then Config.layers(clampedDt) end
-    local view = Config.stars and camera.ViewportSize
+    local view = Config.stars and Config.frameViewport
     if Config.stars and view then Config.starfall(clampedDt, view) end
     if Config.Mode == "None" then
         hideUnused(prevLines, prevCircles, prevTris)
