@@ -1,8 +1,9 @@
 local INVERT_ALPHA = false
 local density, quality, landings = 1, "Balanced", true
 local size, visibility = 1.10, 0.85
+local Config
 local function opacity(value)
-    value = math.clamp(value * visibility, 0, 1)
+    value = math.clamp(value * visibility * (Config.weatherPaintAlpha or 1), 0, 1)
     return INVERT_ALPHA and 1 - value or value
 end
 
@@ -14,7 +15,7 @@ local player = Players.LocalPlayer
 
 if _G.WeatherCleanup then pcall(_G.WeatherCleanup) end
 
-local Config = {
+Config = {
     Enabled = true,
     Mode = "Rain",
 
@@ -1372,10 +1373,13 @@ local function tickRain(dt, camPos, camera, target)
                             end
                             local width = math.max(1, math.floor(size * (Config.Mode == "Drizzle" and 1.1 or 1.6) + 0.5))
                             if not drop.CachedOccluded and not Config.maskLine(a, b, width, Config.depthAt(top), Config.depthAt(bottom)) then
-                                if drop.LastSize ~= size or drop.LastVisibility ~= visibility then
-                                    drop.Line.Thickness = math.max(1, math.floor(size * (Config.Mode == "Drizzle" and 1.1 or 1.6) + 0.5))
+                                if drop.LastSize ~= size then
+                                    drop.Line.Thickness = width
+                                    drop.LastSize = size
+                                end
+                                if drop.LastVisibility ~= visibility or drop.LastFade ~= Config.weatherPaintAlpha then
                                     drop.Line.Transparency = opacity(drop.Strength)
-                                    drop.LastSize, drop.LastVisibility = size, visibility
+                                    drop.LastVisibility, drop.LastFade = visibility, Config.weatherPaintAlpha
                                 end
                                 drop.Line.From, drop.Line.To = a, b
                                 show = true
@@ -2415,16 +2419,70 @@ Config.layerNames = { "Butterflies", "Leaves", "Trails", "Twinkle" }
 local modes = { "Rain", "Drizzle", "Thunder", "Snow", "Blizzard", "Blossoms", "Fireflies" }
 local levels = { "Light", "Medium", "Heavy" }
 local qualities = { "Low", "Balanced", "High" }
-local function selectMode(idx, name)
-    name = name or modes[idx + 1]
+-- The menu remembers the requested preset immediately. The active preset is
+-- swapped only at zero opacity so we never simulate two weather fields at once.
+function Config.applyWeatherMode(name)
     if not name or name == Config.Mode then return end
     Config.Mode = name
     clearDrops()
     clearFireflies()
     clearFlakes()
     activeBolts = {}
+    flashAge = -1
+    if flashSquare then flashSquare.Visible = false end
     nextBoltTimer = randf(1.2, 2.6)
     tune()
+    if Config.refreshPalette then Config.refreshPalette() end
+end
+function Config.finishTransition()
+    Config.applyWeatherMode(Config.requestedMode or Config.Mode)
+    Config.transitionProgress = Config.Mode == "None" and 0 or 1
+    Config.transitionAlpha = Config.transitionProgress
+    Config.weatherPaintAlpha = 1
+end
+function Config.stepTransition(dt)
+    local target = Config.requestedMode or Config.Mode
+    if not Config.smoothTransitions or not Config.Enabled then
+        if target ~= Config.Mode or Config.transitionProgress ~= (Config.Mode == "None" and 0 or 1) then
+            Config.finishTransition()
+        end
+        return
+    end
+    local progress = Config.transitionProgress
+    if progress == nil then progress = Config.Mode == "None" and 0 or 1 end
+    if target == Config.Mode and progress == (Config.Mode == "None" and 0 or 1) then return end
+    local step = math.max(0, dt) * 2000 / (Config.transitionDuration or 900)
+    if target ~= Config.Mode then
+        if Config.Mode == "None" then
+            Config.applyWeatherMode(target)
+            progress = 0
+        elseif step >= progress then
+            step = step - progress
+            Config.applyWeatherMode(target)
+            progress = 0
+        else
+            progress = progress - step
+            step = 0
+        end
+    end
+    if target == Config.Mode then
+        if Config.Mode == "None" then progress = 0
+        else progress = math.min(1, progress + step) end
+    end
+    Config.transitionProgress = progress
+    Config.transitionAlpha = progress * progress * (3 - 2 * progress)
+end
+local function selectMode(idx, name)
+    name = name or modes[idx + 1]
+    if not name or name == Config.requestedMode then return end
+    Config.requestedMode = name
+    if not Config.transitionReady or not Config.smoothTransitions or not Config.Enabled then
+        Config.finishTransition()
+    elseif Config.Mode == "None" and name ~= "None" then
+        -- Starting from clear skies must wake the idle renderer immediately.
+        Config.applyWeatherMode(name)
+        Config.transitionProgress, Config.transitionAlpha = 0, 0
+    end
 end
 local function selectDensity(idx, name)
     name = name or levels[idx + 1]
@@ -2440,7 +2498,10 @@ local function setDistance(v)
     Config.MAX_RENDER_DISTANCE = math.clamp(v, 10, 1000)
 end
 local function setVisibility(v) visibility = math.clamp(v, 20, 100) / 100 end
-local function setEnabled(v) Config.Enabled = v end
+local function setEnabled(v)
+    Config.Enabled = v
+    if not v and Config.transitionReady then Config.finishTransition() end
+end
 Config.weatherRates = { "60", "90", "120", "144", "165", "240", "Unlimited" }
 do
     -- Weather drawing objects persist between updates; the overlay stays uncapped.
@@ -2567,6 +2628,13 @@ Config.options = {}
 for i, name in ipairs(modes) do Config.options[i] = name end
 Config.options[#modes + 1] = "None"
 selectMode = bind("weather", loaded.weather and "None" or "Rain", selectMode, Config.options)
+Config.setSmoothTransitions = bind("smoothTransitions", true, function(v)
+    Config.smoothTransitions = v
+    if not v and Config.transitionReady then Config.finishTransition() end
+end)
+Config.setTransitionDuration = bind("transitionMs", 900, function(v)
+    Config.transitionDuration = v
+end, nil, 300, 2500)
 selectDensity = bind("amount", "Medium", selectDensity, levels)
 setSize = bind("size", 110, setSize, nil, 65, 180)
 setVisibility = bind("visibility", 85, setVisibility, nil, 20, 100)
@@ -2757,6 +2825,9 @@ for _, mode in ipairs(Config.pickers) do
     }
 end
 refreshPalette()
+Config.refreshPalette = refreshPalette
+Config.transitionReady = true
+Config.finishTransition()
 local function comboIndex(list, name)
     for i, v in ipairs(list) do if v == name then return i - 1 end end
     return 0
@@ -2764,10 +2835,10 @@ end
 
 local syncingTypes = false
 local function chooseWeather(index, mode, value)
-    if syncingTypes or (not value and mode ~= Config.Mode) then return end
-    if value and mode == Config.Mode then return end
+    local previous = Config.requestedMode or Config.Mode
+    if syncingTypes or (not value and mode ~= previous) then return end
+    if value and mode == previous then return end
     syncingTypes = true
-    local previous = Config.Mode
     if value then
         selectMode(index - 1, mode)
     else
@@ -2791,6 +2862,7 @@ Config.pages = { "Weather", "Nature", "Wind", "Sky" }
 Config.layerLabels = { Butterflies = "Butterflies", Leaves = "Autumn Leaves", Trails = "Wind Trails", Twinkle = "Twinkling Stars" }
 local function drawMenu(tab)
     rebuildMenu = false
+    local selected = Config.requestedMode or Config.Mode
     local types = tab:Section("Weather Types V2", "Left", Config.pages)
     local page = types.page
     local all = type(page) ~= "number"
@@ -2800,7 +2872,7 @@ local function drawMenu(tab)
         local version = colorVersions[mode] or 0
         if index then
             types:Toggle("wt_type_" .. mode, mode == "Thunder" and "Thunder  -  Lightning" or mode,
-                Config.Mode == mode, function(v) chooseWeather(index, mode, v) end)
+                selected == mode, function(v) chooseWeather(index, mode, v) end)
         else
             types:Toggle("wt_layer_" .. mode, label, saved[mode], mode == "Butterflies" and Config.toggleButterflies or Config.switch[mode])
         end
@@ -2812,7 +2884,7 @@ local function drawMenu(tab)
                 colorVersions.bolt = light
                 saveColorSetting("lightningHex", toHex(light))
             end)
-            if Config.Mode ~= "Thunder" then return end
+            if selected ~= "Thunder" then return end
             types:Combo("wt_light_style", "Lightning style", Config.lightStyles,
                 comboIndex(Config.lightStyles, saved.lightStyle), Config.pickLight)
             types:SliderInt("wt_storm_duration_v2" .. suffix, "Lightning fade time (Default is 405 ms)", 1, 2000,
@@ -2877,10 +2949,12 @@ local function drawMenu(tab)
     scene:Combo("wt_quality", "Quality", qualities, comboIndex(qualities, saved.quality), selectQuality)
     scene:Combo("wt_hz", "Weather updates (Hz)", Config.weatherRates, comboIndex(Config.weatherRates, saved.weatherHz), Config.setWeatherRate)
     scene:Toggle("wt_land", "Landing effects", saved.landings, setLandings)
+    scene:Toggle("wt_smooth_transitions", "Smooth weather transitions", saved.smoothTransitions, Config.setSmoothTransitions)
+    scene:SliderInt("wt_transition_ms", "Transition duration (ms)", 300, 2500, saved.transitionMs, Config.setTransitionDuration)
     local reset
-    if Config.Mode ~= "None" then
+    if selected ~= "None" then
         reset = tab:Section("Colors", "Left")
-        if Config.Mode == "Thunder" then
+        if selected == "Thunder" then
             reset:Button("Reset rain color", colorCallbacks.Thunder.reset)
             reset:Button("Reset lightning color and fade", function()
                 colorVersions.bolt = corona
@@ -2891,7 +2965,7 @@ local function drawMenu(tab)
                 rebuildMenu = true
             end)
         else
-            reset:Button("Reset " .. Config.Mode .. " color", colorCallbacks[Config.Mode].reset)
+            reset:Button("Reset " .. selected .. " color", colorCallbacks[selected].reset)
         end
     end
     for _, name in ipairs(Config.layerNames) do
@@ -2960,6 +3034,7 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
     activeTris = 0
 
     if hidden then
+        Config.finishTransition()
         for _, d in ipairs(drops) do
             if d.Showing then d.Line.Visible = false end
             d.Showing = false
@@ -2998,6 +3073,7 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
     recycleBudget = math.max(2, math.ceil((quality == 'Low' and 10 or 18) * math.min(1, clampedDt * 60)))
     frameCenter = getPlayerPos(character) or camPos
     Config.updateAvatarOcclusion(character, camera, cf, look)
+    Config.stepTransition(clampedDt)
 
     if Config.GUST_ENABLED or Config.Leaves or Config.Trails or (Config.Mode ~= "Fireflies" and Config.Mode ~= "None") then
         updateGust(clampedDt)
@@ -3016,6 +3092,7 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
         hideUnused(prevLines, prevCircles, prevTris)
         return
     end
+    Config.weatherPaintAlpha = Config.transitionAlpha or 1
     if snowy() then
         if #drops > 0 then clearDrops() end
         if #fireflies > 0 then clearFireflies() end
@@ -3046,5 +3123,6 @@ cleanupConnection = RunService.RenderStepped:Connect(function(dt)
     end
 
     if Config.Mode ~= "Thunder" or Config.thunderRain then distantWeather(camera, camPos, clampedDt) end
+    Config.weatherPaintAlpha = 1
     hideUnused(prevLines, prevCircles, prevTris)
 end)
