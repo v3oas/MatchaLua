@@ -213,10 +213,55 @@ function Config.disposeFailedImage(image)
     end
 end
 
-function Config.suspendRendering()
+function Config.reportRuntimeFailure(err, phase, recovered)
+    local labels = {
+        frame = "weather frame", ["splash-init"] = "splash image setup",
+        ["splash-draw"] = "splash drawing", ["splash-retire"] = "splash retirement",
+        ["splash-reset"] = "splash detail change", ["splash-dispose"] = "splash disposal"
+    }
+    local text = type(err) == "string" and err:sub(1, 512):match("^[^\r\n]*") or ""
+    local lower = text:lower()
+    local reason = type(err) == "string" and "unclassified runtime/backend error" or "non-text runtime/backend error"
+    if lower:find("weather image disposal failed", 1, true) then
+        reason = "image disposal failed"
+    elseif lower:find("attempt to index nil", 1, true) then
+        reason = "nil value accessed"
+    elseif lower:find("attempt to call", 1, true) then
+        reason = "invalid function call"
+    elseif lower:find("attempt to perform arithmetic", 1, true) then
+        reason = "invalid arithmetic operand"
+    elseif lower:find("attempt to compare", 1, true) then
+        reason = "invalid comparison"
+    elseif lower:find("table index is nil", 1, true) then
+        reason = "missing table key"
+    elseif lower:find("invalid argument", 1, true) or lower:find("bad argument", 1, true) then
+        reason = "invalid argument"
+    elseif lower:find("out of memory", 1, true) then
+        reason = "memory allocation failed"
+    elseif lower:find("not supported", 1, true) or lower:find("unsupported", 1, true) then
+        reason = "operation not supported by backend"
+    elseif lower:find("404 not found", 1, true) or lower:find("http 404", 1, true) then
+        reason = "HTTP resource not found (404)"
+    end
+    local line = tonumber(text:match("^Matcha:(%d+):") or text:match("%.luau?:(%d+):"))
+    local summary = (labels[phase] or "weather runtime") .. ": " .. reason
+    if line and line >= 1 and line <= 100000 then
+        summary = summary .. " (reported script line " .. line .. ")"
+    end
+    if not Config.firstRuntimeFailure then Config.firstRuntimeFailure = summary end
+    if recovered then
+        print("[Weather] Optional splash images unavailable; using Full detail. " .. summary)
+    else
+        print("[Weather] Runtime failure: " .. summary)
+    end
+    return summary
+end
+
+function Config.suspendRendering(err, phase)
     if Config.renderSuspended then return end
     Config.renderSuspended = true
     Config.perfSample = nil
+    Config.pauseReason = Config.reportRuntimeFailure(err, phase or "frame")
     Config.faultHidePending = {}
     for _, drawing in ipairs(LinePool) do Config.hideFaultDrawing(drawing) end
     for _, drawing in ipairs(CirclePool) do Config.hideFaultDrawing(drawing) end
@@ -1042,6 +1087,7 @@ do
     function Config.occlusionInfo()
         if Config.renderSuspended then
             print("[Weather] Rendering is paused after a runtime failure; reload Weather to resume.")
+            if Config.pauseReason then print("[Weather] Runtime failure: " .. Config.pauseReason) end
         end
         local result = "camera not ready; enable weather and try again"
         if frameCamera and basisValid then
@@ -2723,6 +2769,46 @@ do
         return a/asset.a>=lo and a/asset.a<=hi and b/asset.b>=lo and b/asset.b<=hi
             and sag+2*b*math.sin(math.abs(theta-asset.theta)*.5)<=limit
     end
+    local function disposeEllipse(image)
+        local ok,result=pcall(function() return image:Remove() end)
+        if ok and result~=false then return true,true end
+        local hidden=pcall(function() image.Visible=false end)
+        if hidden then
+            local read,visible=pcall(function() return image.Visible end)
+            if read and visible==true then hidden=false end
+        end
+        return hidden,false
+    end
+    local function disableEllipses(err,phase,partial)
+        unsupported=true
+        local retained,uncertain={},false
+        local function retire(image)
+            if not image then return end
+            local safe,removed=disposeEllipse(image)
+            if not removed then retained[#retained+1]={image=image} end
+            if not safe then uncertain=true end
+        end
+        for _,st in ipairs(all) do
+            if st.owner and st.owner.splashEllipse==st then
+                st.owner.splashEllipse=nil;st.owner.splashEllipseDone=true
+            end
+            retire(st.image)
+        end
+        retire(partial)
+        all,live,buckets=retained,{},{}
+        assets=nil;created,frameNew=#retained,0;Config.splashEllipseActive=false
+        local reported=Config.reportRuntimeFailure and pcall(Config.reportRuntimeFailure,err,phase,not uncertain)
+        if uncertain then error("Weather optional splash cleanup was not confirmed.",0) end
+        if not reported then print("[Weather] Optional splash textures paused; using Full splash rings for this run.") end
+        return false
+    end
+    local function submitEllipse(st,px,py,w,h,eps,alpha)
+        if not st.x or math.abs(st.x-px)>eps or math.abs(st.y-py)>eps then
+            st.image.Position=Vector2.new(px,py);st.x,st.y=px,py
+        end
+        if st.w~=w or st.h~=h then st.image.Size=Vector2.new(w,h);st.w,st.h=w,h end
+        paint(st.image,st,COL_SPLASH,alpha)
+    end
     function Config.trySplashEllipse(owner,x,y,rx,ry,fx,fy,n,alpha,dist)
         local mode=Config.splashDetail
         if unsupported or owner.splashEllipseDone or (mode~="Smooth" and mode~="Compact") then return false end
@@ -2751,12 +2837,12 @@ do
             else
                 if created>=192 or frameNew>=2 then return false end
                 local image
-                local ok=pcall(function()
+                local ok,err=pcall(function()
                     image=Drawing.new("Image")
                     image.Visible=false
                     image.Data=assetData(asset)
                 end)
-                if not ok then Config.disposeFailedImage(image);unsupported=true;return false end
+                if not ok then return disableEllipses(err,"splash-init",image) end
                 st={image=image,asset=asset,key=key}
                 created,frameNew=created+1,frameNew+1;all[#all+1]=st
             end
@@ -2765,16 +2851,12 @@ do
         local artifactW=st.asset.w*a/st.asset.a
         local artifactH=st.asset.h*b/st.asset.b
         local px,py=x-artifactW*.5,y-artifactH*.5
-        local eps=Config.positionEpsilon
-        if not st.x or math.abs(st.x-px)>eps or math.abs(st.y-py)>eps then
-            st.image.Position=Vector2.new(px,py);st.x,st.y=px,py
-        end
-        if st.w~=artifactW or st.h~=artifactH then st.image.Size=Vector2.new(artifactW,artifactH);st.w,st.h=artifactW,artifactH end
-        paint(st.image,st,COL_SPLASH,alpha)
+        local ok,err=pcall(submitEllipse,st,px,py,artifactW,artifactH,Config.positionEpsilon,alpha)
+        if not ok then return disableEllipses(err,"splash-draw") end
         st.stamp=stamp;st.life=owner.splashEllipseLife;owner.splashEllipseSeen=true;Config.splashEllipseActive=true
         return true
     end
-    function Config.endSplashEllipses()
+    local function finishEllipseFrame()
         for i=#live,1,-1 do
             local st=live[i]
             if st.stamp~=stamp then
@@ -2791,7 +2873,11 @@ do
         end
         stamp,frameNew=stamp+1,0;Config.splashEllipseActive=#live>0
     end
-    function Config.resetSplashEllipseDisplay()
+    function Config.endSplashEllipses()
+        local ok,err=pcall(finishEllipseFrame)
+        if not ok then disableEllipses(err,"splash-retire") end
+    end
+    local function resetEllipseDisplay()
         for i=#live,1,-1 do
             local st=live[i]
             if st.visible then st.image.Visible=false;st.visible=false end
@@ -2804,6 +2890,10 @@ do
             pool[#pool+1]=st;live[i]=nil
         end
         stamp,frameNew=stamp+1,0;Config.splashEllipseActive=false
+    end
+    function Config.resetSplashEllipseDisplay()
+        local ok,err=pcall(resetEllipseDisplay)
+        if not ok then disableEllipses(err,"splash-reset") end
     end
     function Config.hideFaultSplashEllipses()
         for _,st in ipairs(all) do Config.hideFaultDrawing(st.image) end
@@ -5937,8 +6027,8 @@ do
                 if Config.splashDetail == name then return end
                 Config.splashDetail = name
                 if Config.resetSplashEllipseDisplay and not Config.renderSuspended then
-                    local ok = pcall(Config.resetSplashEllipseDisplay)
-                    if not ok then Config.suspendRendering() end
+                    local ok, err = pcall(Config.resetSplashEllipseDisplay)
+                    if not ok then Config.suspendRendering(err, "splash-reset") end
                 end
             end, Config.splashDetails)
         if loaded.splashDetail ~= saved.splashDetail then saveDelay = 0.4 end
@@ -6525,8 +6615,8 @@ do
                 if not clampedDt and not idle then return end
             end
             Config.weatherIdle = idle
-            local ok = pcall(renderWeatherFrame, dt, idle, clampedDt)
-            if not ok then Config.suspendRendering() end
+            local ok, err = pcall(renderWeatherFrame, dt, idle, clampedDt)
+            if not ok then Config.suspendRendering(err, "frame") end
         end)
 
     end
