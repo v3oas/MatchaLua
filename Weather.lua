@@ -2903,6 +2903,7 @@ do
         all,live,buckets={},{},{};assets=nil;created,frameNew=0,0;Config.splashEllipseActive=false
     end
 end
+
 local function stroke(a, b, color, width, alpha, d1, d2)
     local ax, ay, bx, by = a.X, a.Y, b.X, b.Y
     if Config.maskLine(a, b, width, d1, d2, ax, ay, bx, by) then return end
@@ -3966,6 +3967,7 @@ local function startSplash(drop, hit)
     drop.splashX,drop.splashY,drop.splashZ=center.X,center.Y,center.Z
     drop.splashNX,drop.splashNY,drop.splashNZ=n.X,n.Y,n.Z
     drop.SplashAge = 0
+    drop.profileShortRipple=Config.performanceProfile and Config.Mode=="Thunder"
     drop.splashEllipseLife=(drop.splashEllipseLife or 0)+1
     drop.splashEllipseDone=false
     drop.splashEllipseSeen=false
@@ -3981,7 +3983,7 @@ local function updateSplash(drop, dt, camera)
     if drop.SplashAge < 0 then return end
 
     drop.SplashAge = drop.SplashAge + dt
-    local alpha = drop.SplashAge / Config.SPLASH_DURATION
+    local alpha = drop.SplashAge / (Config.SPLASH_DURATION * (drop.profileShortRipple and .70 or 1))
 
     if alpha >= 1 then
         drop.SplashAge = -1
@@ -6019,6 +6021,16 @@ do
         setDistance = bind("distance", 500, setDistance, nil, 10, 1000)
         selectQuality = bind("quality", "Balanced", selectQuality, qualities)
         Config.setWeatherRate = bind("weatherHz", "Unlimited", Config.setWeatherRate, Config.weatherRates)
+        Config.setPerformanceProfile = bind("performanceProfile", false, function(v)
+            if Config.performanceProfile == v then return end
+            Config.performanceProfile = v
+            if not Config.renderSuspended and Config.Mode=="Thunder" then
+                local ok,err=pcall(function()
+                    if Config.resetSplashEllipseDisplay then Config.resetSplashEllipseDisplay() end
+                end)
+                if not ok then Config.suspendRendering(err,"splash-reset") end
+            end
+        end)
         setWind = bind("wind", false, setWind)
         setLandings = bind("landings", true, setLandings)
         Config.splashDetails = { "Full", "Smooth", "Compact" }
@@ -6394,6 +6406,7 @@ do
             scene:Combo("wt_splash_detail", "Splash detail", Config.splashDetails,
                 comboIndex(Config.splashDetails, saved.splashDetail), Config.setSplashDetail)
             local performance = tab:Section("Performance", "Right")
+            performance:Toggle("wt_performance_profile", "Performance profile", saved.performanceProfile, Config.setPerformanceProfile)
             performance:Combo("wt_hz", "Update rate (Hz)", Config.weatherRates, comboIndex(Config.weatherRates, saved.weatherHz), Config.setWeatherRate)
             performance:Button("Run performance check (3s)", Config.startPerfSample)
             performance:Button("Check weather occlusion", Config.occlusionInfo)
@@ -6552,7 +6565,7 @@ do
                 if #fireflies > 0 then clearFireflies() end
                 local rainCount = Config.RAIN_COUNT
                 if Config.Mode == "Thunder" then
-                    rainCount = math.floor(rainCount * Config.THUNDER_COUNT_MULT)
+                    rainCount = math.floor(rainCount * (Config.performanceProfile and 1 or Config.THUNDER_COUNT_MULT))
                 end
 
                 if Config.GUST_AFFECTS_COUNT and gustIntensity > 0 then
