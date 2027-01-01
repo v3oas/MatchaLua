@@ -4427,7 +4427,7 @@ local function drawBolt(bolt, dt, camera)
     end
     for j, path in ipairs(bolt.paths) do
         local main = j == 1
-        if path.cacheEpoch~=bolt.cacheEpoch then
+        if path.cacheEpoch~=bolt.cacheEpoch or (cacheable and not path.projected) then
             path.cacheEpoch=bolt.cacheEpoch
             if cacheable then
                 path.projected=path.projected or {}
