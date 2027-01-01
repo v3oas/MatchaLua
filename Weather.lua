@@ -193,8 +193,6 @@ local function hideUnused(prevLines, prevCircles, prevTris)
     end
 end
 
--- Pause rendering after a failed frame; retain UI and settings.
-
 function Config.hideFaultDrawing(drawing)
     if not drawing then return end
     local ok = pcall(function() drawing.Visible = false end)
@@ -205,8 +203,6 @@ function Config.hideFaultDrawing(drawing)
         end
     end
 end
-
--- Dispose failed sprite allocations before using the fallback.
 
 function Config.disposeFailedImage(image)
     if not image then return end
@@ -337,8 +333,6 @@ local function getPlayerPos(char)
     return frameCamera
 end
 
--- Some builds report a local camera child even with its owning root
--- excluded from RaycastParams. Validate ownership before peeling it.
 function Config.belongsToWeatherForeground(part,root)
     return part:IsDescendantOf(root)
 end
@@ -390,8 +384,6 @@ local function raycastVisible(origin, direction, params, skyProbe)
             if not already then
                 tried=tried or {}
                 tried[#tried+1]=inst
-                -- A fully transparent leaf can be excluded from this single
-                -- weather ray. Never exclude a parent containing geometry.
                 local canPeel=localForeground
                 if not canPeel then
                     local ok,children=pcall(function() return inst:GetChildren() end)
@@ -441,7 +433,7 @@ local function raycastVisible(origin, direction, params, skyProbe)
             if visible then return hit end
         end
     end
-    if skyProbe then return true end -- Unresolved transparent stack: retain sky occlusion.
+    if skyProbe then return true end
 end
 
 local function advance(p, mx, my, mz, dt, horizon)
@@ -476,9 +468,6 @@ local function getGround(x, z, baseY)
     )
 end
 
--- Physical shelter and camera visibility are independent. A camera may
--- see under a platform; precipitation should still remain above it.
--- Only actual hits from the existing visual-weather query establish cover.
 do
     local pools={{},{}}
     local shortDown=Vector3.new(0,-768,0)
@@ -505,10 +494,6 @@ do
             end
             if pool.credit>=1 then
                 pool.credit=pool.credit-1
-                -- Shelter only needs the vertical column above a particle.
-                -- Reserve 192 studs below its current position (greater than
-                -- the fastest configured fall across the normal cache life),
-                -- and refresh if it ever crosses that checked lower bound.
                 local top=math.max(baseY,y-480)+500
                 local span,down=768,shortDown
                 local above=top-y
@@ -537,8 +522,6 @@ end
 function Config.weatherStampEye(item)
     item.weatherEyeX,item.weatherEyeY,item.weatherEyeZ=Config.cameraX,Config.cameraY,Config.cameraZ
 end
--- A tiny, private weather-only uncertainty grid. A blocked weather
--- sample can only demand MORE verification; it never certifies visibility.
 do
     local hazard,visits={},{}
     function Config.weatherBin(x,y)
@@ -590,9 +573,6 @@ do
 end
 
 do
-    -- The overlay can draw hundreds of times per second, while avatar pose
-    -- changes come from the game. Sample part properties at 144 Hz, then
-    -- reproject the cached boxes whenever the camera or local root moves.
     local parts, masks = {}, {}
     local partCount, maskCount = 0, 0
     local nextParts, nextPose = 0, 0
@@ -682,8 +662,6 @@ do
                 end
             end
         end
-        -- Own camera children get a projection mask, never a world ray hit.
-        -- Keep separate caps so a viewmodel cannot exhaust the avatar budget.
         collect(camera, true, 48)
         cameraPartCount = n
         collect(character, false, 64)
@@ -691,9 +669,6 @@ do
         partCount = n
     end
 
-    -- GetComponents yields nine scalars in one native call. Verify the
-    -- layout against the vector properties before using it; older VMs
-    -- retain the original accessor path.
     local matrixAxes,matrixNonSymmetric
     local function readMatrix(cf) return cf:GetComponents() end
     local function readAxes(cf) return cf.RightVector,cf.UpVector,cf.LookVector end
@@ -735,8 +710,6 @@ do
             pos=part.Position
             if not pos then return false end
         end
-        -- Camera children outside the immediate view cannot be viewmodels.
-        -- Restrict this mask to foreground parts; never collect world objects.
         if e.cameraPart then
             if pos then posX,posY,posZ=pos.X,pos.Y,pos.Z end
             dx,dy,dz=posX-Config.cameraX,posY-Config.cameraY,posZ-Config.cameraZ
@@ -851,8 +824,6 @@ do
         end
         if far <= clipNear then return end
 
-        -- A camera inside a local body/accessory box must not turn its
-        -- near-plane-clipped silhouette into a full-screen weather mask.
         if near < clipNear then
             local dx,dy,dz=x+e.px,y+e.py,z+e.pz
             local a=e.axx*e.axx+e.axy*e.axy+e.axz*e.axz
@@ -892,10 +863,6 @@ do
             left,top,right,bottom=min(left,p[1]),min(top,p[2]),max(right,p[1]),max(bottom,p[2])
         end
         if right<0 or left>halfW*2 or bottom<0 or top>halfH*2 then return end
-        -- If the build doesn't expose its near plane, a tiny foreground
-        -- box between the eye and .5 studs can accidentally fill the
-        -- whole overlay. Only reclip an implausibly large near-plane
-        -- mask; ordinary guns and known camera planes are unaffected.
         if e.cameraPart and nearSupported~=true and not forcedNear and near<0.1 then
             local w=max(0,min(halfW*2,right)-max(0,left))
             local h=max(0,min(halfH*2,bottom)-max(0,top))
@@ -988,8 +955,6 @@ do
         local characterChanged=character~=lastCharacter
         local cameraChanged=camera~=rayCamera
         if characterChanged or cameraChanged then
-            -- Camera children are viewmodels, not world roofs or wall surfaces.
-            -- Rebuild only when either owning root changes, not every frame.
             local ignored={}
             if character then ignored[#ignored+1]=character end
             if camera then ignored[#ignored+1]=camera end
@@ -1021,8 +986,6 @@ do
             sampleDue=true
             dirty=true
         end
-        -- Roblox clips foreground geometry at .1-.5 studs. Use the exact
-        -- plane when exposed; otherwise use the minimum documented plane.
         if sampleDue and cameraPartCount>0 and nearSupported~=false then
             local ok,value=pcall(readNearPlane,camera)
             local newSupport=ok and type(value)=="number" and value<=-0.09999 and value>=-0.50001
@@ -1040,7 +1003,7 @@ do
             if changed then dirty=true end
         end
         local camX,camY,camZ=Config.cameraX,Config.cameraY,Config.cameraZ
-        Config.frameHeadPart=nil -- a body-only refresh must not reuse a previous sample
+        Config.frameHeadPart=nil
         if sampleDue then sampleHead(character,x,y,z) end
         local firstPerson=false
         if headX then
@@ -1049,8 +1012,6 @@ do
             firstPerson=distance2<0.75*0.75 or (cameraPartCount>0 and distance2<1.4*1.4)
         end
         Config.weatherNearForeground=firstPerson or cameraPartCount>0
-        -- Body hulls are not used in first person. Keep the camera
-        -- viewmodel poses fresh and capture the body immediately on exit.
         if (character or camera) and sampleDue then
             if sampleParts(x,y,z,firstPerson,false) then dirty=true end
             sampleX,sampleY,sampleZ=x,y,z
@@ -1061,9 +1022,6 @@ do
         elseif not character and not camera and sampleDue then
             nextPose=elapsed+1/144
         end
-        -- Smooth camera travel already gets refreshed by particle-local timers.
-        -- Only a camera replacement or a large single-frame teleport invalidates
-        -- every ray cache at once; ordinary motion must not force a ray storm.
         local invalidate=characterChanged or cameraChanged or not cx
         if not invalidate then
             local dx,dy,dz=camX-cx,camY-cy,camZ-cz
@@ -1081,7 +1039,6 @@ do
         end
     end
 
-    -- Diagnostic only: report weather query outcomes without object names or positions.
     function Config.occlusionInfo()
         if Config.renderSuspended then
             print("[Weather] Rendering is paused after a runtime failure; reload Weather to resume.")
@@ -1288,7 +1245,6 @@ do
     end
 end
 
--- Optional continuous ripple rendering. Full always uses the original segments.
 do
     local assets
     local function loadAssets()
@@ -2776,10 +2732,6 @@ do
         local a,b=math.sqrt(rx*rx+fx*fx),math.sqrt(ry*ry+fy*fy)
         local r=math.max(a,b)
         if a<.72 or b<.72 or r>(compact and 30 or 20) then return false end
-        -- The covariance of the projected ellipse is [a², ab*c; ab*c, b²].
-        -- Preserve its shear using baked row-angle templates. The largest
-        -- singular value bounds polygon sagitta, and the row-angle difference
-        -- bounds the residual contour displacement after screen scaling.
         local c=math.clamp((rx*ry+fx*fy)/(a*b),-1,1)
         local theta=math.acos(c)
         local aa,bb=a*a,b*b
@@ -2797,8 +2749,6 @@ do
             local pool=buckets[key]
             if pool and #pool>0 then st=pool[#pool];pool[#pool]=nil
             else
-                -- Every image receives its baked data once. If there are
-                -- no spare slots the original segments render immediately.
                 if created>=192 or frameNew>=2 then return false end
                 local image
                 local ok=pcall(function()
@@ -2831,8 +2781,6 @@ do
                 st.image.Visible,st.visible=false,false
                 if st.owner.splashEllipse==st then
                     st.owner.splashEllipse=nil
-                    -- Once a ripple returns to line geometry, finish that event
-                    -- with lines rather than toggling repeatedly mid-animation.
                     if st.life==st.owner.splashEllipseLife then st.owner.splashEllipseDone=true end
                 end
                 st.owner=nil
@@ -2918,8 +2866,6 @@ do
     else paint(l,st,color,alpha) end
     return a,b
     end
-    -- Exact repeated geometry keeps the original segments and updates style.
-    -- Only rings completely outside the current mask union can use this.
     function Config.reuseWeatherRing(owner,n,x,y,rx,ry,fx,fy,depth,rd,fd,color,byte)
         local r=owner.ringMemo
         if r and r.stamp==epoch-1 and r.n==n and r.x==x and r.y==y and r.rx==rx and r.ry==ry and r.fx==fx and r.fy==fy
@@ -3176,7 +3122,6 @@ do
                 local ok=pcall(function() st.image.Data=png end)
                 if not ok then
                     unavailable=true
-                    -- Unlink a failed texture only after disposing of its image.
 
                     Config.disposeFailedImage(st.image)
                     b.keys[key]=nil
@@ -3227,7 +3172,6 @@ local function blossom(sc,r,spin,alpha,key,x,y)
     end
 end
 
--- Keep the seventh point at 2*pi rather than snapping it to the first.
 Config.hexCos,Config.hexSin={},{}
 for i=0,6 do
     local angle=i*math.pi/3
@@ -3246,9 +3190,6 @@ local function settleMark(sc, r, age, flower, key, alphaAtCutoff)
     local tint = COL_SNOW_LAND
     local x,y=sc.X,sc.Y
     local ringAlpha=.72*(1-a)*endFade
-    -- Compact uses the existing rounded landing sprite; Full/Smooth retain
-    -- the six original hex strokes. Possible mask overlap falls back to
-    -- per-segment visibility checks instead of drawing a covered sprite.
     local compact=Config.splashDetail=="Compact" and key and Config.splashRingSprite(sc,w,h/w,ringAlpha,key,x,y,tint)
     if not compact then
         local prev=Vector2.new(x+Config.hexCos[0]*w,y+Config.hexSin[0]*h)
@@ -3605,7 +3546,6 @@ local function inFront(dx, dy, dz)
     local along = dx * forwardX + dz * forwardZ
     return math.abs(dy * (viewX * forwardX + viewZ * forwardZ) - along * viewY) <= depth * tanY
 end
--- The player owns the weather field. Camera distance only affects projection and detail.
 function Config.range2(x, z)
     local dx, dz = x - Config.centerX, z - Config.centerZ
     return dx * dx + dz * dz
@@ -3908,7 +3848,6 @@ local function createDrop(i)
         Showing = false,
     }
     drop.rainX,drop.rainY,drop.rainZ = spawnPosition(drop, true)
-    -- Acquire the line only after the spawn query succeeds.
     local line = table.remove(Config.spareRain) or Drawing.new("Line")
     drop.Line = line
     Config.pendingRainDrawing = line
@@ -4206,7 +4145,7 @@ local function tickRain(dt, camPos, camera, target)
                 if hit then startSplash(drop, hit) end
                 respawn(drop)
             else
-                local top -- Only materialize world vectors for native projection/rays.
+                local top
                 local dx,dy,dz=x-ex,y-ey,z-ez
                 local rx,rz=x-cx,z-cz
                 local radial2=rx*rx+rz*rz
@@ -4545,17 +4484,12 @@ local function flightLevel(center, dt)
     flyBaseY = flyTargetY + (flyBaseY - flyTargetY) * math.exp(-5.22068261937779 * dt)
     return flyBaseY
 end
--- Keep only positions seen by the firefly's existing world-visibility probes.
--- Reproject them for this camera; never drag old screen pixels along with it.
 do
     local generation, budget = 0, 0
     function Config.switchFlyTrails(v)
         Config.fireflyTrails = v
         generation = generation + 1
     end
-    -- Only the native verified projection can be cached. Fallback projection is
-    -- deliberately always evaluated. A roll, zoom, resize or camera move
-    -- invalidates the appropriate key even when the look direction is unchanged.
     local lens, pose, worldRevision = {}, 0, 0
     function Config.layerProjectionKeys()
         if not fast then return nil,nil end
@@ -4935,7 +4869,6 @@ local function distantWeather(camera, cam, dt)
                         local d=math.sqrt(dx*dx+dy*dy+dz*dz)
                         local radius=math.sqrt(Config.range2(ix,iz))
                         if ok and radius<limit and py>=f.ground-.04 then
-                            -- A clear falling drop does not certify the separate landing point.
                             local regular=false
                             local extra=false
                             if not regular then
@@ -5308,9 +5241,6 @@ function Config.initLayers()
             item.sample=elapsed
             return item.clear
         end
-        -- In open air let an already validated sample retain its opacity
-        -- while its bounded refresh is queued. More cautiously expire a
-        -- sample during a recent observed obstruction.
         if uncertain and item.clear and elapsed>(item.sample or 0)+.95
             and Config.weatherEyeChanged(item,recheck*1.8) then return false end
         return item.clear
@@ -5345,7 +5275,6 @@ function Config.initLayers()
         0.73, 0.43, 0.62, 0.41, 0.48, 0.60, 0.40, 0.56,
         0.28, 0.66, 0, 0.26, 0.37, 0.27,
     }
-    -- Four numbers per face: three vertex indices, then a palette slot.
     local foreFaces = {
         1, 2, 10, 3, 2, 3, 10, 3, 3, 11, 10, 1, 3, 4, 11, 2, 4, 5, 11, 2,
         5, 6, 11, 2, 11, 6, 10, 1, 6, 7, 10, 1, 7, 8, 10, 1, 8, 9, 10, 1, 9, 1, 10, 1,
@@ -5759,7 +5688,7 @@ function Config.initLayers()
 end
 Config.initLayers()
 
-do -- Keep menu/setup locals out of the renderer chunk register budget.
+do
     local function configureWeatherRuntime()
         Config.layerNames = { "Butterflies", "Leaves", "Trails", "Twinkle" }
         local modes = { "Rain", "Drizzle", "Thunder", "Snow", "Blizzard", "Blossoms", "Fireflies" }
@@ -5874,7 +5803,6 @@ do -- Keep menu/setup locals out of the renderer chunk register budget.
                 if started and not force and interval then
                     phase = phase + dt
                     if phase + 0.000000001 < interval then return end
-                    -- Retain fractional timing credit, but never redraw in a burst.
                     phase = math.max(0, phase - math.floor((phase + 0.000000001) / interval) * interval)
                 else
                     phase = 0
@@ -6048,7 +5976,6 @@ do -- Keep menu/setup locals out of the renderer chunk register budget.
             Blossoms = { rose, blush, pollen },
             Fireflies = { gold, honey, lime, COL_FIREFLY_CORE }
         }
-        -- The first entry may be white, so choose a useful accent as the reference.
         local colorBase = { Rain = COL_RAIN, Drizzle = COL_RAIN, Thunder = COL_RAIN,
             Snow = COL_SNOW_ARM, Blizzard = COL_SNOW_ARM, Blossoms = rose, Fireflies = gold }
         Config.pickers = {}
